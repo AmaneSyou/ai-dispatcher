@@ -4,7 +4,18 @@
 
 本地任务调度器：把低难度、重复性的工作交给便宜的 DSH（DeepSeek Harness），疑难和复核留给 Claude / Codex，最终验收交给人。
 
-当前版本 v0.2：DSH、Claude、Codex 三个代理都已接入；自动判断难度分配、失败自动升级（默认 DSH → Claude → Codex → 人）、验收通过后另一家复核、大任务拆分、一键合并 / 撤销、导出补丁 / 推送到你自己的仓库、项目准备命令、订阅额度保护、托盘通知、图形面板和自定义外观。**面板里的“帮助”页**有上手教程、一次复杂任务的完整流程和常见问题。手机远程还没做。
+当前版本 v0.3：DSH、Claude、Codex 三个主力代理，加上可选的 Claude（API）、Gemini 和 Claude（Antigravity）；自动判断难度分配、失败自动升级（默认 DSH → Claude → Codex → 人）、验收通过后另一家复核、大任务拆分、一键合并 / 撤销、导出补丁 / 推送到你自己的仓库、项目准备命令、订阅额度保护、托盘通知、图形面板和自定义外观。**面板里的“帮助”页**有上手教程、一次复杂任务的完整流程和常见问题。手机远程还没做。
+
+v0.3 相比 v0.2：
+
+- 新代理 **Claude（API）**：用 Anthropic API Key 经 Claude Agent SDK 运行，按 API 计费，有每轮 / 每天的美元上限（适合套餐赠送的 API 额度）。还可以让调度器里的 Claude 一律用 API Key，订阅额度全部留给你自己用。
+- 新代理 **Gemini** 和 **Claude（Antigravity）**：经 Google Antigravity 的 `agy` 命令行运行，各用各的额度组，可以进升级链、当复核人。
+- 按任务选“没过时交给谁”（`add --escalate`：不交 / 指定代理 / 按默认顺序），按任务关掉 AI 复核（`add --no-review`）。
+- 验收命令退出码 75 表示“要人判断”：任务直接交给你，不重试、不升级；`regate <id>` 只重跑验收。
+- 项目可以设工作区外的只读目录（`readRoots`）：AI 能读、能运行里面的程序，写入一律终止。
+- 运行锁：同一时间只有一个调度器处理队列。
+- 面板：跑的过程中实时显示 token；登录 Claude / Codex 后不用重启；额度区加 Claude（API）；已经开着时不再多开窗口。
+- 审计减少误杀（只读目录里的输出重定向、`python -c` 里的代码、搜索关键词、看图工具等）；`reject --reason-file` 支持多行驳回意见。
 
 v0.2 相比 v0.1：新增面板“帮助”页；导出补丁和推送到你的仓库；验收时会被执行的构建配置（`build.rs`、`.cargo`、`.npmrc` 等）默认受保护；修复 pnpm 新版本的依赖缓存位置、删除任务副本时残留 `node_modules` 的问题。
 
@@ -23,6 +34,8 @@ v0.2 相比 v0.1：新增面板“帮助”页；导出补丁和推送到你的�
 |---|---|
 | Claude Code（Claude Pro 等订阅） | 安装 Claude 桌面版或命令行后登录即可，调度器会自动找到 |
 | Codex（ChatGPT Plus 等订阅） | 安装 Codex 桌面版后登录即可 |
+| Claude（API）（Anthropic API Key） | 把 key 单独保存到 `工作目录\secrets\anthropic.key`，另需装了 `claude-agent-sdk` 的 Python；`check` 会检查 |
+| Google Antigravity（`agy` 命令行） | 安装并登录后可启用 Gemini 和 Claude（Antigravity） |
 | pnpm / Rust / Python | 你的项目需要时，用下面的 `安装工具.ps1` 装进程序目录，不改系统设置 |
 
 **安装步骤：**
@@ -81,7 +94,7 @@ v0.2 相比 v0.1：新增面板“帮助”页；导出补丁和推送到你的�
 .\bin\dispatch.cmd run       # 启动调度器，看板在 http://127.0.0.1:7788/
 ```
 
-其余命令：`list`、`show <id>`、`accept <id>`、`reject <id>`、`retry <id> [--fresh]`、`cancel <id>`。
+其余命令：`list`、`show <id>`、`accept <id>`、`reject <id> [--reason-file <文件>]`、`retry <id> [--fresh]`、`regate <id>`、`cancel <id>`。`add` 还可以加 `--escalate none|claude-api|agy-claude|codex|gemini|claude|default`（没过时交给谁，可逗号连写）和 `--no-review`（不要 AI 复核）。
 
 ## 一个任务的流程
 
@@ -102,13 +115,15 @@ v0.2 相比 v0.1：新增面板“帮助”页；导出补丁和推送到你的�
 4. 勾了“自动合并”时，每个子任务验收通过后自动合并（同样先复检，合并一次只做一个）；不勾就由你逐个合并。
 5. 全部子任务合并后，大任务显示“已合并”。取消大任务会一起取消还没结束的子任务，已合并的保留。
 
-## 三个代理
+## 代理
 
 | 代理 | 启动方式 | 限制 |
 |---|---|---|
 | DSH | headless `--json`，按 token 计预算 | 自带沙盒 workspace-write，关闭子代理和联网 |
 | Claude | `claude -p --output-format stream-json` | `--restricted`、不读用户设置和 MCP、无人审批（一律拒绝）、命令只放行项目的验收/自查命令和只读 git |
 | Codex | `codex exec --json` | 忽略用户配置（插件、MCP、记忆），单独开启 Windows 沙盒，workspace-write、禁网、从不请求审批 |
+| Claude（API，可选） | `scripts/claude_api_worker.py`（Claude Agent SDK），按 API 计费 | 不读用户设置、`--restricted`、无人审批、只给 7 个工具、每轮 / 每天美元上限 |
+| Gemini / Claude（Antigravity，可选） | `agy` 命令行 stream-json | 每轮临时设置只放行验收命令和只读 git；联网搜索、浏览器、子代理、MCP 等一律终止 |
 
 - 某个代理用完轮次仍未通过，调度器保留失败现场并交给升级链上的下一个，新代理第一轮会收到交接说明。
 - Claude / Codex 报“额度用完”时：不计轮次，任务放回队列，该代理暂停到恢复时间（解析不出就暂停 `quotaPauseMinutes`）。
@@ -128,7 +143,8 @@ v0.2 相比 v0.1：新增面板“帮助”页；导出补丁和推送到你的�
 
 | 路径 | 内容 |
 |---|---|
-| `src/adapters/dsh.ts` | DSH 启动、事件流解析、token 记账、实时审计 |
+| `src/adapters/` | 各代理的启动、事件流解析、用量记账、实时审计（`dsh`、`claude`、`claude-api`、`codex`、`gemini`） |
+| `src/lock.ts` | 运行锁：同一时间只有一个调度器处理队列 |
 | `src/audit.ts` | 工具调用审计规则 |
 | `src/gates.ts` | 验收关卡 |
 | `src/runner.ts` | 调度循环：并发、预算、重试、状态流转 |

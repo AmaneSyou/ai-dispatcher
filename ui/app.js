@@ -6,7 +6,16 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmt = (n) => Number(n || 0).toLocaleString('zh-CN');
 const lines = (s) => String(s || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 
-const AGENT_NAME = { dsh: 'DSH', claude: 'Claude', codex: 'Codex', auto: '自动' };
+const AGENT_NAME = { dsh: 'DSH', claude: 'Claude', codex: 'Codex', gemini: 'Gemini', 'agy-claude': 'Claude（Antigravity）', 'claude-api': 'Claude（API）', auto: '自动' };
+const usd = (n) => `$${Number(n || 0).toFixed(2)}`;
+
+// Claude（API）促销额度：估计剩余（调度器 + 登记过账本的程序的花费），余额以 Console 为准
+function apiCreditStatus(c) {
+	if (!c.enabled) return { cls: 'off', text: '未启用' };
+	if (!c.available) return { cls: 'bad', text: c.skipped ? c.skipped.replace(/^claude-api（|）$/g, '') : '不可用' };
+	if (c.block) return { cls: 'warn', text: '暂停派发' };
+	return { cls: 'ok', text: c.running ? `运行中 ${c.running}` : '可用' };
+}
 const LABEL = { queued: '排队中', running: '运行中', gating: '验收中', needs_human: '需要你处理', passed: '待你验收', accepted: '已接受', rejected: '已驳回', cancelled: '已取消', failed: '失败', merged: '已合并', planned: '待批准拆分', split: '已拆分', reviewing: '复核中' };
 // retry：卡片上直接给“重试”；clear：标题栏给“清除”（只从看板隐藏，记录和分支保留）
 const COLS = [
@@ -146,7 +155,15 @@ function renderTop() {
 			else detail = '<span class="sub">额度未知（运行一次后显示）</span>';
 			return `<div class="chip${s.cls === 'warn' || s.cls === 'bad' ? ' warn' : ''}"><span class="name">${AGENT_NAME[a.name]}</span><span>${detail}</span><span class="${s.cls === 'ok' ? 'sub' : 'w'}">${esc(s.text)}</span></div>`;
 		})
-		.join('') + '<button type="button" class="btn mini" data-refresh-quota>刷新额度</button>';
+		.join('') +
+		(state.apiCredit?.enabled
+			? (() => {
+					const c = state.apiCredit;
+					const s = apiCreditStatus(c);
+					return `<div class="chip${s.cls === 'warn' || s.cls === 'bad' ? ' warn' : ''}"><span class="name">${AGENT_NAME['claude-api']}</span><span>估计剩 <b>${usd(c.remaining)}</b> · 今日 ${usd(c.todayUsd)}</span><span class="${s.cls === 'ok' ? 'sub' : 'w'}">${esc(s.text)}</span></div>`;
+				})()
+			: '') +
+		'<button type="button" class="btn mini" data-refresh-quota>刷新额度</button>';
 }
 
 // ---------- 看板 ----------
@@ -261,7 +278,7 @@ async function openTask(id) {
 		.map((a, i) => {
 			const free = UNCOUNTED[a.error_code];
 			const outcome = a.outcome === 'completed' ? '正常完成' : a.outcome ? `出错（${esc(a.error_code || a.outcome)}）` : '进行中';
-			return `<details${i === d.attempts.length - 1 ? ' open' : ''}><summary>第 ${i + 1} 次运行 · ${AGENT_NAME[a.agent] || esc(a.agent)} · ${outcome}${free ? ` · <span class="reason">${free}，不计入轮数</span>` : ''} · 输入 ${fmt(a.tokens_in)} / 输出 ${fmt(a.tokens_out)} / 缓存 ${fmt(a.tokens_cache_read)}</summary>
+			return `<details${i === d.attempts.length - 1 ? ' open' : ''}><summary>第 ${i + 1} 次运行 · ${AGENT_NAME[a.agent] || esc(a.agent)} · ${outcome}${free ? ` · <span class="reason">${free}，不计入轮数</span>` : ''} · ${a.outcome ? '' : '到目前为止 '}输入 ${fmt(a.tokens_in)} / 输出 ${fmt(a.tokens_out)} / 缓存 ${fmt(a.tokens_cache_read)}</summary>
 			${a.final_text ? `<pre>${esc(a.final_text)}</pre>` : '<p class="hint">没有汇报内容</p>'}
 			<div class="meta">日志：${esc(a.log_path)}</div></details>`;
 		})
@@ -522,7 +539,21 @@ function renderQuota() {
 			if (a.pause) body += `<div class="note">${esc(a.pause.reason)}</div>`;
 			return `<div class="qcard"><header><span class="big">${AGENT_NAME[a.name]}</span><span class="badge ${s.cls}">${esc(s.text)}</span></header>${body}</div>`;
 		})
-		.join('');
+		.join('') + apiCreditCard(state.apiCredit);
+}
+
+function apiCreditCard(c) {
+	if (!c?.enabled) return '';
+	const s = apiCreditStatus(c);
+	const pct = c.base > 0 ? Math.round((c.remaining / c.base) * 100) : 0;
+	const from = c.calibrated ? `按你 ${when(c.calibrated.at)} 填的 Console 余额 ${usd(c.calibrated.usd)} 往下减` : `按本期（${when(c.cycleStart)} 起）每期 ${usd(c.monthlyUsd)} 往下减，还没校准`;
+	const todayPct = c.dailyMaxUsd > 0 ? Math.max(0, Math.round(((c.dailyMaxUsd - c.todayUsd) / c.dailyMaxUsd) * 100)) : 0;
+	let body = meter('估计剩余（促销额度）', pct, `约 ${usd(c.remaining)} / ${usd(c.base)} · ${from}`, 10);
+	body += meter('调度器今日上限', todayPct, `今日已花 ${usd(c.todayUsd)} / 每天最多 ${usd(c.dailyMaxUsd)}（到了就不再派给它）`, 0);
+	body += `<div class="sub">${c.calibrated ? '校准以后' : '本期'}花费：调度器 ${usd(c.spentDispatcher)} · 桌面「Claude对话(API额度)」${usd(c.spentOther)}</div>`;
+	body += '<div class="sub">普通 API key 查不到余额，这里是估算：Playground、别的程序的花费看不到，<b>以 Console 的账单页为准</b>。在“设置 → Claude（API）”填一次 Console 上看到的余额，估算会准很多。</div>';
+	if (c.block) body += `<div class="note">${esc(c.block)}</div>`;
+	return `<div class="qcard"><header><span class="big">${AGENT_NAME['claude-api']}</span><span class="badge ${s.cls}">${esc(s.text)}</span></header>${body}</div>`;
 }
 
 // ---------- 日志 ----------
@@ -590,8 +621,33 @@ function claudePaidFields(v) {
 		<label>每轮最多花费（美元）<span class="opt">仅 API Key 方式</span><input id="s-claude-paidMaxUsdPerRun" type="number" min="0.1" max="100" step="0.1" value="${esc(v.paidMaxUsdPerRun)}"></label>
 		<label>每天最多花费（美元）<span class="opt">仅 API Key 方式</span><input id="s-claude-paidDailyMaxUsd" type="number" min="0.5" max="10000" step="0.5" value="${esc(v.paidDailyMaxUsd)}"></label>
 	</div>
-	<p class="hint">API Key：${v.keyPresent ? '<b>已放好</b>' : '<b>还没有</b>'}（文件位置 <code>${esc(v.keyFile)}</code>，只放 key 本身；调度器只在付费模式下才使用它）</p>`;
+	<label class="inline"><input type="checkbox" id="s-claude-apiOnly"${v.apiOnly ? ' checked' : ''}>调度器里的 Claude 一律用 API Key（不用订阅额度，订阅全部留给你自己；付费方式要选 Console API Key，仍受上面的每日上限约束）</label>
+	<p class="hint">API Key：${v.keyPresent ? '<b>已放好</b>' : '<b>还没有</b>'}（文件位置 <code>${esc(v.keyFile)}</code>，只放 key 本身；调度器只在付费模式或勾了“一律用 API Key”时才使用它）</p>`;
 }
+
+// Claude（API）：花费上限和额度估算（每期多少、几号发、Console 余额校准）
+function apiSettings(v) {
+	const money = (id, val, min, max, step, label, opt = '') =>
+		`<label>${label}${opt ? ` <span class="opt">${opt}</span>` : ''}<input id="${id}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(val ?? '')}"></label>`;
+	return `<div class="agentset"><h3>Claude（API） <span class="tag">扣 Max 每月送的 API 促销额度</span></h3>
+		<p class="hint">经 Agent SDK 按 API 计费。只有派单时选了它（<code>--escalate claude-api</code> 或交给它）才会用；不在默认升级顺序里。</p>
+		<div class="row four">
+			${money('s-capi-maxUsdPerRun', v.maxUsdPerRun, 0.1, 100, 0.1, '每轮最多花费（美元）')}
+			${money('s-capi-dailyMaxUsd', v.dailyMaxUsd, 0.5, 10000, 0.5, '每天最多花费（美元）', '到了就不再派')}
+			${money('s-capi-monthly', v.monthlyCreditUsd, 0, 100000, 1, '每期额度（美元）')}
+			${num('s-capi-cycleDay', v.creditCycleDay, 1, 28, '每月几号发新额度')}
+		</div>
+		<div class="row two">
+			${money('s-capi-balance', v.creditBalanceUsd, 0, 100000, 0.01, 'Console 上看到的余额（美元）', '可选；填了就从这个数往下减，清空 = 不校准')}
+			<p class="hint">${v.creditBalanceAt ? `上次填写：${when(v.creditBalanceAt)}（改了数字保存时会记下新的时间；到了下一期自动作废）` : '还没填过：面板按“每期额度 − 本期记录到的花费”估算，看不到 Playground 等其他用法，可能偏高。'}</p>
+		</div></div>`;
+}
+
+// Antigravity 的两家：没有付费模式，设置里显示这段说明代替付费设置
+const AGY_HINT = {
+	gemini: 'Gemini 通过 Antigravity 命令行 agy 运行，用 Antigravity 的 Gemini 额度组（和你自己用 Antigravity 共用），没有付费模式：额度到保留线就不再派。终端命令只放行项目的验收命令和只读 git；联网搜索、浏览器、子代理等工具一用就终止。',
+	'agy-claude': 'Antigravity 里的 Claude（Opus / Sonnet 5.5）：同样经 agy 运行、同样的限制，但用 Antigravity 单独的一组 Claude 额度，和你的 Claude 订阅无关。这组额度不多（实测 Opus 跑一轮小任务约用每周 10%、5 小时 20%），适合复核、判断难度、偶尔接手；模型留空 = Opus 5.5 High，只能选 Claude 模型。和调度器里其他 AI 一样没有记忆，背景靠任务说明。',
+};
 
 async function renderSettings() {
 	let c;
@@ -613,7 +669,10 @@ async function renderSettings() {
 			${modelPicker(name, v.model, modelLists[name])}
 			<label>思考强度 <span class="opt">选项随模型变化；留空用默认</span><select id="s-${name}-effort">${effortOptions(name, v.model, v.effort)}</select></label>
 		</div>
-		<div class="paidset">
+		${
+			AGY_HINT[name]
+				? `<p class="hint">${AGY_HINT[name]}</p>`
+				: `<div class="paidset">
 			<label class="inline"><input type="checkbox" id="s-${name}-usePaid"${v.usePaid ? ' checked' : ''}>免费额度用到保留线后，继续使用付费额度（${name === 'codex' ? 'Codex 充值余额' : '方式在下面选'}）</label>
 			<p class="hint">命令行总是先用订阅额度再用付费额度，所以开启后会先用掉为你保留的那部分。</p>
 			<div class="row two">
@@ -621,8 +680,9 @@ async function renderSettings() {
 				${name === 'codex' ? `<label>余额低于多少时停止<input id="s-codex-paidMinBalance" type="number" min="0" step="any" value="${esc(v.paidMinBalance)}"></label>` : '<div></div>'}
 			</div>
 			${name === 'claude' ? claudePaidFields(v) : ''}
-		</div></div>`;
-	const step = (i) => `<label>第 ${i + 1} 步<select id="s-esc-${i}"><option value="">不使用</option>${['dsh', 'claude', 'codex'].map((a) => `<option value="${a}"${c.escalation[i] === a ? ' selected' : ''}>${AGENT_NAME[a]}</option>`).join('')}</select></label>`;
+		</div>`
+		}</div>`;
+	const step = (i) => `<label>第 ${i + 1} 步<select id="s-esc-${i}"><option value="">不使用</option>${['dsh', 'claude', 'codex', 'gemini', 'agy-claude'].map((a) => `<option value="${a}"${c.escalation[i] === a ? ' selected' : ''}>${AGENT_NAME[a]}</option>`).join('')}</select></label>`;
 	const status = c.status ? `<p class="hint">当前可用：${c.status.available.map((a) => AGENT_NAME[a]).join(' → ') || '无'}${c.status.skipped.length ? `；未启用：${esc(c.status.skipped.join('，'))}` : ''}</p>` : '';
 	$('settings').innerHTML = `
 	${lookSection()}
@@ -635,27 +695,27 @@ async function renderSettings() {
 			${num('s-dsh-dailyTokenBudget', ag.dsh.dailyTokenBudget, 0, 1000000000, '每日 token 预算')}
 		</div>
 		<div class="row two">${modelPicker('dsh', ag.dsh.model, modelLists.dsh)}</div></div>
-		${cli('claude', ag.claude)}${cli('codex', ag.codex)}
+		${cli('claude', ag.claude)}${cli('codex', ag.codex)}${cli('gemini', ag.gemini)}${cli('agy-claude', ag['agy-claude'])}${ag['claude-api'] ? apiSettings(ag['claude-api']) : ''}
 		<h2>升级顺序</h2><p class="hint">一个 AI 用完轮数仍没通过验收，就交给下一个；最后一个也没通过，就交给你。</p>
-		<div class="row three">${step(0)}${step(1)}${step(2)}</div>
-		<label class="inline"><input type="checkbox" id="s-takeover"${c.takeover ? ' checked' : ''}>Claude 和 Codex 互相接管：一方额度不足或不可用、另一方还有余量时，把排队中的任务交给另一方</label>
-		<h2>额度保护</h2><p class="hint">Claude / Codex 的订阅额度剩余降到这个比例时，就不再自动派任务给它，这部分留给你自己聊天用。填 0 表示不保留。</p>
+		<div class="row five">${step(0)}${step(1)}${step(2)}${step(3)}${step(4)}</div>
+		<label class="inline"><input type="checkbox" id="s-takeover"${c.takeover ? ' checked' : ''}>互相接管：一家额度不足或不可用、另一家还有余量时，把排队中的任务交给它（Claude 订阅不够先交给 Claude（Antigravity），再到 Codex、Gemini；Codex 不够先交给 Claude）</label>
+		<h2>额度保护</h2><p class="hint">Claude / Codex / Antigravity（Gemini 组、Claude 组分开算）的订阅额度剩余降到这个比例时，就不再自动派任务给它，这部分留给你自己用。填 0 表示不保留。</p>
 		<div class="row two">
 			${num('s-g-five', c.quotaGuard.fiveHourReservePercent, 0, 90, '5 小时窗口给你保留（%）')}
 			${num('s-g-week', c.quotaGuard.weeklyReservePercent, 0, 90, '每周窗口给你保留（%）')}
 		</div>
 		<h2>自动分配（判断难度）</h2><p class="hint">新建任务时“交给谁”选“自动”，就先让一个 AI 快速看一下代码、判断难度，再交给最合适又最省钱的 AI。每次判断会用掉一点额度。选的那家没额度时先换另一家。</p>
 		<div class="row two">
-			<label>由谁判断<select id="s-tr-agent">${['codex', 'claude'].map((a) => `<option value="${a}"${c.triage.agent === a ? ' selected' : ''}>${AGENT_NAME[a]}</option>`).join('')}</select></label>
-			<label class="inline"><input type="checkbox" id="s-tr-dsh"${c.triage.dshFallback ? ' checked' : ''}>Codex 和 Claude 都没有额度时，让 DSH 自己判断</label>
+			<label>由谁判断<select id="s-tr-agent">${['codex', 'claude', 'agy-claude', 'gemini'].map((a) => `<option value="${a}"${c.triage.agent === a ? ' selected' : ''}>${AGENT_NAME[a]}</option>`).join('')}</select></label>
+			<label class="inline"><input type="checkbox" id="s-tr-dsh"${c.triage.dshFallback ? ' checked' : ''}>这几家都没有额度时，让 DSH 自己判断</label>
 		</div>
 		<h2>复核</h2><p class="hint">验收通过后，先让另一个 AI 看一遍改动；有重要问题就交回原来的 AI 修改，再交给你。复核者不会复核自己做的。复核的 AI 都没有额度时不会等，直接交给你，并在任务上写明“没有复核”。</p>
 		<label class="inline"><input type="checkbox" id="s-rv-on"${c.review.enabled ? ' checked' : ''}>开启复核</label>
 		<div class="row four">
-			<label>由谁复核<select id="s-rv-agent">${['claude', 'codex'].map((a) => `<option value="${a}"${c.review.agent === a ? ' selected' : ''}>${AGENT_NAME[a]}</option>`).join('')}</select></label>
+			<label>由谁复核<select id="s-rv-agent">${['claude', 'codex', 'agy-claude', 'gemini'].map((a) => `<option value="${a}"${c.review.agent === a ? ' selected' : ''}>${AGENT_NAME[a]}</option>`).join('')}</select></label>
 			<label>复核哪些任务<select id="s-rv-scope"><option value="dsh"${c.review.scope === 'dsh' ? ' selected' : ''}>只复核 DSH 做的</option><option value="all"${c.review.scope === 'all' ? ' selected' : ''}>全部</option></select></label>
 			${num('s-rv-rounds', c.review.maxFixRounds, 0, 3, '发现问题最多返工几次')}
-			<label class="inline"><input type="checkbox" id="s-rv-fb"${c.review.fallback ? ' checked' : ''}>没额度时换另一家复核</label>
+			<label class="inline"><input type="checkbox" id="s-rv-fb"${c.review.fallback ? ' checked' : ''}>没额度时换别家复核</label>
 		</div>
 		<h2>通知</h2><p class="hint">在任务栏右下角弹出提醒（托盘图标运行时）。</p>
 		<div class="row three">
@@ -695,13 +755,13 @@ async function renderSettings() {
 		<div class="actions end"><button type="button" class="btn" id="makeDemo2">创建演示项目</button><button type="button" class="btn primary" id="saveProject">保存项目</button></div>
 	</div>`;
 
-	for (const n of ['dsh', 'claude', 'codex']) wireModelPicker(n);
+	for (const n of ['dsh', 'claude', 'codex', 'gemini', 'agy-claude']) wireModelPicker(n);
 	wireLook();
 	$('refreshModels').onclick = () => act(() => api('/api/models/refresh', {})).then(() => renderSettings());
 
 	$('saveSettings').onclick = () => {
 		const v = (id) => $(id).value;
-		for (const n of ['dsh', 'claude', 'codex']) {
+		for (const n of ['dsh', 'claude', 'codex', 'gemini', 'agy-claude']) {
 			if ($(`s-${n}-model`).value === CUSTOM && !modelValue(n)) return toast(`${AGENT_NAME[n]} 选了“自定义”，请填写模型名`, true);
 		}
 		const cliVals = (n) => ({
@@ -712,21 +772,22 @@ async function renderSettings() {
 			quotaPauseMinutes: Number(v(`s-${n}-quotaPauseMinutes`)),
 			model: modelValue(n),
 			effort: v(`s-${n}-effort`),
-			usePaid: $(`s-${n}-usePaid`).checked,
-			paidDailyMaxRuns: Number(v(`s-${n}-paidDailyMaxRuns`)),
+			// Antigravity 的两家没有付费设置那一块
+			...(AGY_HINT[n] ? {} : { usePaid: $(`s-${n}-usePaid`).checked, paidDailyMaxRuns: Number(v(`s-${n}-paidDailyMaxRuns`)) }),
 			...(n === 'codex' ? { paidMinBalance: Number(v('s-codex-paidMinBalance') || 0) } : {}),
 			...(n === 'claude'
 				? {
 						paidMethod: v('s-claude-paidMethod'),
 						paidMaxUsdPerRun: Number(v('s-claude-paidMaxUsdPerRun')),
 						paidDailyMaxUsd: Number(v('s-claude-paidDailyMaxUsd')),
+						apiOnly: $('s-claude-apiOnly').checked,
 					}
 				: {}),
 		});
 		for (const n of ['claude', 'codex']) {
 			if ($(`s-${n}-usePaid`).checked && !c.agents[n].usePaid && !confirm(`开启 ${AGENT_NAME[n]} 的付费额度后，调度器会先用完为你保留的订阅额度，再开始花付费额度（每天最多 ${v(`s-${n}-paidDailyMaxRuns`)} 轮）。确定开启吗？`)) return;
 		}
-		const escalation = [0, 1, 2].map((i) => v(`s-esc-${i}`)).filter(Boolean);
+		const escalation = [0, 1, 2, 3].map((i) => v(`s-esc-${i}`)).filter(Boolean);
 		act(async () => {
 			const r = await api('/api/settings', {
 				agents: {
@@ -739,6 +800,19 @@ async function renderSettings() {
 					},
 					claude: cliVals('claude'),
 					codex: cliVals('codex'),
+					gemini: cliVals('gemini'),
+					'agy-claude': cliVals('agy-claude'),
+					...($('s-capi-monthly')
+						? {
+								'claude-api': {
+									maxUsdPerRun: Number(v('s-capi-maxUsdPerRun')),
+									dailyMaxUsd: Number(v('s-capi-dailyMaxUsd')),
+									monthlyCreditUsd: Number(v('s-capi-monthly')),
+									creditCycleDay: Number(v('s-capi-cycleDay')),
+									creditBalanceUsd: v('s-capi-balance').trim() === '' ? null : Number(v('s-capi-balance')),
+								},
+							}
+						: {}),
 				},
 				escalation,
 				takeover: $('s-takeover').checked,

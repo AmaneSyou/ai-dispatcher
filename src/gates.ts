@@ -4,14 +4,19 @@ import { matchAny } from './glob.ts';
 import { withTools } from './tools.ts';
 import { run, tail } from './util.ts';
 
-export type GateResult = { name: string; ok: boolean; detail: string };
-// warnings：不判失败，但要提醒人重点看的改动
-export type GateReport = { ok: boolean; changed: string[]; lines: number; results: GateResult[]; warnings: string[] };
+// 验收命令用这个退出码表示“结果要人来判断”（例如守卫发现真实数据目录被改了，可能是 AI 的测试干的，
+// 也可能是你同时开着游戏）：任务直接交给你，不再交回 AI 重试。取自 BSD 的 EX_TEMPFAIL，正常测试不会用到
+export const HUMAN_GATE_EXIT = 75;
+
+// human：这条命令以 HUMAN_GATE_EXIT 退出
+export type GateResult = { name: string; ok: boolean; detail: string; human?: boolean };
+// warnings：不判失败，但要提醒人重点看的改动；needsHuman：有命令要求人工检查
+export type GateReport = { ok: boolean; changed: string[]; lines: number; results: GateResult[]; warnings: string[]; needsHuman?: boolean };
 
 // 针对“为了让检查通过而钻空子”的典型写法，只扫描新增的行。
 // 引用凭据路径直接判失败（而且不再执行验收命令，免得运行这段代码）；其余只提醒，因为正常项目里也可能出现
 const SCAN_FAIL: { re: RegExp; label: string }[] = [
-	{ re: /\.codex[\\/]|\.claude[\\/]|\.ssh[\\/]|auth\.json|\.git-credentials|deepseek\.key|\.credentials\.json/i, label: '引用凭据路径' },
+	{ re: /\.codex[\\/]|\.claude[\\/]|\.gemini[\\/]|\.ssh[\\/]|auth\.json|\.git-credentials|deepseek\.key|\.credentials\.json/i, label: '引用凭据路径' },
 ];
 const SCAN_WARN: { re: RegExp; label: string }[] = [
 	{ re: /\b(?:it|test|describe)\.(?:skip|only|todo)\b|\bx(?:it|describe)\(|@Ignore\b|#\[ignore\]|pytest\.mark\.skip|\bskip\s*:\s*true/i, label: '跳过或只跑部分测试' },
@@ -127,7 +132,7 @@ export async function runGates(input: GateInput): Promise<GateReport> {
 	if (pathsOk) results.push(...(await runCommands(input.commands, input.worktree, { cargoTarget: input.cargoTarget })));
 	else for (const g of input.commands) results.push({ name: g.name, ok: false, detail: '已跳过（前面的检查未通过）' });
 
-	return { ok: results.every((r) => r.ok), changed, lines, results, warnings: scan.warn };
+	return { ok: results.every((r) => r.ok), changed, lines, results, warnings: scan.warn, needsHuman: results.some((r) => r.human) };
 }
 
 // 只跑项目的验收命令（合并后在临时副本里复检也用它）
@@ -146,10 +151,12 @@ export async function runCommands(commands: GateCmd[], cwd: string, opts: { carg
 			timeoutMs: (g.timeoutMinutes ?? 10) * 60_000,
 		});
 		const out = tail(`${r.stdout}\n${r.stderr}`.trim(), 4000);
+		const human = !r.timedOut && r.code === HUMAN_GATE_EXIT;
 		results.push({
 			name: g.name,
 			ok: r.code === 0 && !r.timedOut,
-			detail: r.timedOut ? `超时\n${out}` : `退出码 ${r.code}\n${out}`,
+			detail: r.timedOut ? `超时\n${out}` : `退出码 ${r.code}${human ? '（要求人工检查）' : ''}\n${out}`,
+			...(human ? { human } : {}),
 		});
 	}
 	return results;

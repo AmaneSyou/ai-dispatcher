@@ -82,10 +82,12 @@ async function doMerge(cfg: Config, store: Store, id: number): Promise<MergeOutc
 		const results = prep.some((r) => !r.ok) ? prep : await runCommands(p.gates, tmp, { cargoTarget });
 		if (results.some((r) => !r.ok)) {
 			const report = formatReport({ ok: false, changed: [], lines: 0, results, warnings: [] });
-			const msg = '合并后的整体检查没通过，项目没有被改动';
+			// 守卫要求人工检查（退出码 75）不是代码的错，重做也没用：要你先确认
+			const human = results.some((r) => r.human);
+			const msg = human ? '合并后的检查要求人工确认（验收守卫报告了异常），项目没有被改动' : '合并后的整体检查没通过，项目没有被改动';
 			store.updateTask(t.id, { reason: msg, last_report: report });
 			store.addEvent(t.id, null, 'warn', 'merge', `${msg}\n${report}`);
-			return { ok: false, message: `${msg}。可以让 AI 在最新代码上重做` };
+			return { ok: false, message: human ? `${msg}。请看报告，确认没问题后再点合并` : `${msg}。可以让 AI 在最新代码上重做` };
 		}
 		const mergeSha = (await git(cfg.git, tmp, ['rev-parse', 'HEAD'])).trim();
 		await advanceBase(cfg, p.repo, p.baseBranch, baseSha, mergeSha);

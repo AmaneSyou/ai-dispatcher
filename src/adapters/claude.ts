@@ -7,8 +7,18 @@ import { DEFAULT_PAID_USD_PER_RUN } from '../config.ts';
 import { workerEnv } from './dsh.ts';
 import type { JsonlRunOutput } from './jsonl.ts';
 import { classifyErrorText, parseResetAt, runJsonl } from './jsonl.ts';
-import type { Adapter, AgentRunInput, AgentRunResult, QuotaWindows } from './types.ts';
+import type { Adapter, AgentRunInput, AgentRunResult, QuotaWindows, Usage } from './types.ts';
 import { emptyResult } from './types.ts';
+
+// assistant 事件里 message.usage 的四项（Claude Code 和 Agent SDK 的字段名相同）
+function messageUsage(u: Record<string, any>): Usage {
+	return {
+		tokensIn: Number(u.input_tokens) || 0,
+		tokensOut: Number(u.output_tokens) || 0,
+		tokensCacheRead: Number(u.cache_read_input_tokens) || 0,
+		tokensCacheWrite: Number(u.cache_creation_input_tokens) || 0,
+	};
+}
 
 // 只给文件工具和命令工具；不给子代理、联网、MCP。命令工具只放行项目的验收/自查命令和只读 git
 export const CLAUDE_TOOLS = 'Read,Write,Edit,Glob,Grep,Bash,PowerShell';
@@ -50,9 +60,19 @@ export function claudeArgs(cfg: CliAgentConfig, sessionId: string, resume: boole
 	return args;
 }
 
-export function createClaudeParser(sessionId: string, audit: AuditContext, onAudit?: (v: AuditVerdict, tool: string) => void, maxSubagents = 0) {
+export function createClaudeParser(
+	sessionId: string,
+	audit: AuditContext,
+	onAudit?: (v: AuditVerdict, tool: string) => void,
+	maxSubagents = 0,
+	onUsage?: (u: Usage) => void,
+) {
 	const result = emptyResult(sessionId);
 	let sawResult = false;
+	// 跑的过程中的用量估算：一条回答会拆成几个 assistant 事件、每个都带同一份 usage，按消息编号只算一次（同编号取最后一份）。
+	// 没有编号的（旧版 Agent SDK 代理）每个事件单独算，可能偏多；最终用量以 result 事件为准
+	const live = new Map<string, Usage>();
+	let unnamed = 0;
 	// 实测事件：system/task_started 表示派出一个子代理，task_notification / task_updated(completed) 表示结束
 	const active = new Set<string>();
 	const started = new Map<string, string>();
@@ -79,6 +99,17 @@ export function createClaudeParser(sessionId: string, audit: AuditContext, onAud
 			if (ev.type === 'system' && ev.task_id && (ev.subtype === 'task_notification' || (ev.subtype === 'task_updated' && ev.patch?.status && ev.patch.status !== 'running'))) {
 				active.delete(String(ev.task_id));
 				return;
+			}
+			if (ev.type === 'assistant' && onUsage && ev.message?.usage && typeof ev.message.usage === 'object') {
+				live.set(ev.message.id ? String(ev.message.id) : `#${unnamed++}`, messageUsage(ev.message.usage));
+				const sum: Usage = { tokensIn: 0, tokensOut: 0, tokensCacheRead: 0, tokensCacheWrite: 0 };
+				for (const u of live.values()) {
+					sum.tokensIn += u.tokensIn;
+					sum.tokensOut += u.tokensOut;
+					sum.tokensCacheRead += u.tokensCacheRead;
+					sum.tokensCacheWrite += u.tokensCacheWrite;
+				}
+				onUsage(sum);
 			}
 			if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
 				for (const block of ev.message.content) {
@@ -139,6 +170,7 @@ export function createClaudeParser(sessionId: string, audit: AuditContext, onAud
 					result.usage.tokensCacheRead += Number(u.cache_read_input_tokens) || 0;
 					result.usage.tokensCacheWrite += Number(u.cache_creation_input_tokens) || 0;
 				}
+				onUsage?.({ ...result.usage });
 				result.finalText = String(ev.result ?? '');
 				if (ev.is_error || ev.subtype !== 'success') {
 					const text = `${ev.subtype ?? ''} ${ev.result ?? ''} ${(ev.errors ?? []).join(' ')}`;
@@ -191,7 +223,7 @@ export function createClaudeAdapter(cfg: CliAgentConfig, exe: string, opts: { ke
 			const resume = Boolean(input.sessionId);
 			const sessionId = input.sessionId ?? randomUUID();
 			const subN = Math.max(0, Math.floor(input.subagents ?? 0));
-			const parser = createClaudeParser(sessionId, input.audit, input.onAudit, subN);
+			const parser = createClaudeParser(sessionId, input.audit, input.onAudit, subN, input.onUsage);
 			const launch = claudeLaunch(cfg, Boolean(input.paid), opts.keyFile ?? null);
 			if (launch.error) return { ...parser.result, outcome: 'error', errorCode: 'INVALID_CREDENTIAL', errorMessage: launch.error };
 			const args = claudeArgs(cfg, sessionId, resume, input.allowCommands, subN);

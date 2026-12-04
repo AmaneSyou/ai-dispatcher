@@ -144,7 +144,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .row.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .row.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .row.four { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-@media (max-width: 760px) { .row.two, .row.three, .row.four { grid-template-columns: 1fr; } }
+.row.five { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
+@media (max-width: 760px) { .row.two, .row.three, .row.four, .row.five { grid-template-columns: 1fr; } }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .actions.end { justify-content: flex-end; align-items: end; padding-bottom: 12px; }
 .warnbox { background: var(--warn-soft); color: var(--warn); border-radius: 8px; padding: 8px 12px; }

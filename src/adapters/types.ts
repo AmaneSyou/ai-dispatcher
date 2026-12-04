@@ -20,6 +20,8 @@ export type AgentRunInput = {
 	subagents?: number;
 	signal: AbortSignal;
 	onAudit?: (v: AuditVerdict, tool: string) => void;
+	// 跑的过程中本轮到目前为止的累计用量（给面板实时显示，Claude 的是估算）；本轮最终用量仍以 result.usage 为准
+	onUsage?: (u: Usage) => void;
 };
 
 // completed：本轮正常结束（不代表任务做对了，那由验收决定）
@@ -65,6 +67,15 @@ export const ENV_ERROR_CODES = new Set([
 	'NETWORK',
 	'SPAWN_FAILED',
 ]);
+
+export function addUsage(a: Usage, b: Usage): Usage {
+	return {
+		tokensIn: a.tokensIn + b.tokensIn,
+		tokensOut: a.tokensOut + b.tokensOut,
+		tokensCacheRead: a.tokensCacheRead + b.tokensCacheRead,
+		tokensCacheWrite: a.tokensCacheWrite + b.tokensCacheWrite,
+	};
+}
 
 export function emptyResult(sessionId: string | null): AgentRunResult {
 	return {

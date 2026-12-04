@@ -3,10 +3,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { dshPaths, launchArgs, PATCHED_IDS, readKey, workerEnv } from './adapters/dsh.ts';
-import { resolveClaude, resolveCodex } from './adapters/resolve.ts';
+import { AGY_CLAUDE_DEFAULT_MODEL, geminiLoggedIn, isClaudeModel } from './adapters/gemini.ts';
+import { resolveClaude, resolveCodex, resolveGemini } from './adapters/resolve.ts';
 import { agentEnabled, claudeLoggedIn, codexLoggedIn, writePatch } from './agents.ts';
 import type { Config, GateCmd, ProjectConfig } from './config.ts';
-import { agentLimits, assertWorkRootSafe, DEFAULT_CLAUDE_KEY_FILE, saveConfig, workPaths } from './config.ts';
+import { agentLimits, assertWorkRootSafe, DEFAULT_CLAUDE_KEY_FILE, ESCALATE_AGENTS, saveConfig, workPaths } from './config.ts';
 import type { Store, Task } from './db.ts';
 import { git, removeWorktree } from './git.ts';
 import { toolStatus } from './tools.ts';
@@ -55,7 +56,32 @@ export type NewTask = {
 	subagentLimits?: Record<string, number>;
 	// 先拆分成小任务：agent 是负责拆分的 AI；childAgent、subagentLimits、autoMerge 留给拆出的子任务
 	split?: { childAgent?: string; autoMerge?: boolean };
+	// 这个任务不要 AI 复核（派单的人自己复查）；拆分任务会传给拆出的子任务
+	noReview?: boolean;
+	// 没过时依次交给谁：null / 不写 = 按设置里的升级顺序；[] = 谁也不交（停下交给你）；拆分任务会传给子任务
+	escalate?: string[] | null;
 };
+
+// 命令行 / 面板写法 → 列表：default（或不写）= null；none = []；其余是逗号分隔的代理名，例如 "claude-api" 或 "claude-api,codex"
+export function parseEscalate(text: string | undefined | null): string[] | null {
+	const s = (text ?? '').trim().toLowerCase();
+	if (!s || s === 'default') return null;
+	if (s === 'none') return [];
+	return s
+		.split(/[,，\s]+/)
+		.map((x) => x.trim())
+		.filter(Boolean);
+}
+
+function checkEscalate(cfg: Config, list: string[] | null | undefined): string[] | null {
+	if (list == null) return null;
+	const bad = list.filter((a) => !(ESCALATE_AGENTS as readonly string[]).includes(a));
+	if (bad.length) throw new Error(`没过时交给谁：不认识 ${bad.join('、')}（能写 ${ESCALATE_AGENTS.join(' / ')}，或 none、default）`);
+	if (new Set(list).size !== list.length) throw new Error('没过时交给谁：同一个代理写了两次');
+	const off = list.filter((a) => !agentEnabled(cfg, a));
+	if (off.length) throw new Error(`没过时交给谁：${off.join('、')} 没有启用`);
+	return list;
+}
 
 export function addTask(cfg: Config, store: Store, input: NewTask): number {
 	const title = input.title?.trim();
@@ -67,7 +93,10 @@ export function addTask(cfg: Config, store: Store, input: NewTask): number {
 	if (agent !== 'auto' && !agentEnabled(cfg, agent)) throw new Error(`代理 ${agent} 未启用`);
 	const maxAttempts = input.maxAttempts && input.maxAttempts > 0 ? Math.min(5, Math.floor(input.maxAttempts)) : agentLimits(cfg, agent === 'auto' ? 'dsh' : agent).maxAttempts;
 	const clean = (xs?: string[]) => (xs ?? []).map((s) => s.trim()).filter(Boolean);
+	const escalate = checkEscalate(cfg, input.escalate);
+	const escalateNote = escalate == null ? '' : escalate.length ? `，没过时交给 ${escalate.join(' → ')}` : '，没过时不交给别家';
 	const subagentLimits: Record<string, number> = {};
+	// Gemini 不开子代理：agy 的子代理在事件流里看不到它们的动作，审计会直接终止
 	for (const a of ['dsh', 'claude', 'codex']) {
 		const n = Math.max(0, Math.min(MAX_SUBAGENTS, Math.floor(Number(input.subagentLimits?.[a]) || 0)));
 		if (n > 0) subagentLimits[a] = n;
@@ -77,13 +106,13 @@ export function addTask(cfg: Config, store: Store, input: NewTask): number {
 		if (childAgent !== 'auto' && !agentEnabled(cfg, childAgent)) throw new Error(`代理 ${childAgent} 未启用`);
 		if (agent === 'auto') throw new Error('拆分要指定由哪个 AI 来拆');
 		// 拆分只读代码，不需要子代理；子代理设置留给拆出的子任务
-		const id = store.createTask({ project: input.project, title, spec, allow: clean(input.allow), readonly: clean(input.readonly), agent, maxAttempts });
+		const id = store.createTask({ project: input.project, title, spec, allow: clean(input.allow), readonly: clean(input.readonly), agent, maxAttempts, noReview: input.noReview, escalate });
 		store.updateTask(id, { kind: 'plan', child_agent: childAgent, child_subagent_limits: subagentLimits, auto_merge: input.split.autoMerge ? 1 : 0 });
-		store.addEvent(id, null, 'info', 'created', `新的大任务：${title}（由 ${agent} 拆分，小任务默认交给 ${childAgent}）`);
+		store.addEvent(id, null, 'info', 'created', `新的大任务：${title}（由 ${agent} 拆分，小任务默认交给 ${childAgent}${input.noReview ? '，不复核' : ''}${escalateNote}）`);
 		return id;
 	}
-	const id = store.createTask({ project: input.project, title, spec, allow: clean(input.allow), readonly: clean(input.readonly), agent, maxAttempts, subagentLimits });
-	store.addEvent(id, null, 'info', 'created', `新任务：${title}（交给 ${agent}）`);
+	const id = store.createTask({ project: input.project, title, spec, allow: clean(input.allow), readonly: clean(input.readonly), agent, maxAttempts, subagentLimits, noReview: input.noReview, escalate });
+	store.addEvent(id, null, 'info', 'created', `新任务：${title}（交给 ${agent}${input.noReview ? '，不复核' : ''}${escalateNote}）`);
 	return id;
 }
 
@@ -248,6 +277,37 @@ export function runChecks(cfg: Config): CheckItem[] {
 			const { ok, text } = codexLoggedIn(exe);
 			report(ok, ok ? `Codex 已登录（${text}）` : `Codex 未登录：请运行 "${exe}" login`);
 		}
+	}
+	const gemini = cfg.agents.gemini;
+	if (gemini?.enabled) {
+		const exe = resolveGemini(gemini.command);
+		if (!exe || !fs.existsSync(exe)) report(false, 'Gemini：找不到 agy.exe（Antigravity 命令行）');
+		else {
+			const { ok, text } = geminiLoggedIn(exe);
+			report(ok, ok ? `Gemini（agy）已登录（${exe}），模型 ${gemini.model ?? '默认'}` : `Gemini（agy）未登录或查不到额度：${text}。打开一次桌面版 Antigravity 登录后再试`);
+		}
+	}
+	const ac = cfg.agents['agy-claude'];
+	if (ac?.enabled) {
+		const exe = resolveGemini(ac.command);
+		const model = ac.model || AGY_CLAUDE_DEFAULT_MODEL;
+		if (!exe || !fs.existsSync(exe)) report(false, 'Claude（Antigravity）：找不到 agy.exe（Antigravity 命令行）');
+		else if (!isClaudeModel(model)) report(false, `Claude（Antigravity）：模型 ${model} 不是 Claude 模型，会用到 Gemini 的额度，请在设置里换一个`);
+		else {
+			const { ok, text } = geminiLoggedIn(exe);
+			report(ok, ok ? `Claude（Antigravity）可用（agy 已登录），模型 ${model}` : `Claude（Antigravity）：agy 未登录或查不到额度：${text}`);
+		}
+	}
+
+	const capi = cfg.agents['claude-api'];
+	if (capi?.enabled) {
+		if (!capi.python || !fs.existsSync(capi.python)) report(false, `Claude（API）：找不到 Python ${capi.python ?? '（没设置 python）'}`);
+		else {
+			const r = spawnSync(capi.python, ['-I', '-c', 'import claude_agent_sdk; print(claude_agent_sdk.__version__)'], { encoding: 'utf8', windowsHide: true });
+			report(r.status === 0, r.status === 0 ? `Claude（API）：Agent SDK ${r.stdout.trim()}（${capi.python}），模型 ${capi.model ?? '默认'}` : `Claude（API）：这个 Python 里导入不了 claude-agent-sdk：${(r.stderr || r.stdout).trim().slice(-300)}`);
+		}
+		const keyFile = path.join(cfg.workRoot, capi.apiKeyFile ?? DEFAULT_CLAUDE_KEY_FILE);
+		report(fs.existsSync(keyFile), fs.existsSync(keyFile) ? 'Claude（API）的 API Key 已放好（内容不显示）' : `Claude（API）缺少 key 文件 ${keyFile}`);
 	}
 
 	for (const [name, p] of Object.entries(cfg.projects)) {

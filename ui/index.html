@@ -47,6 +47,8 @@
 						<option value="dsh">DSH（便宜，适合简单、重复的活）</option>
 						<option value="claude">Claude（复杂代码、调试、审查）</option>
 						<option value="codex">Codex（架构、疑难问题）</option>
+						<option value="gemini">Gemini（架构、疑难问题，用 Antigravity 额度）</option>
+						<option value="agy-claude">Claude（Antigravity）（复杂代码、调试，用 Antigravity 的 Claude 额度）</option>
 					</select>
 				</label>
 			</div>
@@ -66,7 +68,7 @@
 				</label>
 			</div>
 			<fieldset class="subset">
-				<legend>子代理 <span class="opt">每家单独设置，只在这家处理这个任务时生效（例如 DSH 失败升级给 Claude，用的是 Claude 的设置）。量大但简单的活适合开 DSH；Claude / Codex 的子代理很费额度</span></legend>
+				<legend>子代理 <span class="opt">每家单独设置，只在这家处理这个任务时生效（例如 DSH 失败升级给 Claude，用的是 Claude 的设置）。量大但简单的活适合开 DSH；Claude / Codex 的子代理很费额度；Gemini 不支持子代理</span></legend>
 				<div class="row three">
 					<label>DSH<select id="f-sub-dsh" class="f-sub" data-agent="dsh"></select></label>
 					<label>Claude<select id="f-sub-claude" class="f-sub" data-agent="claude"></select></label>
@@ -82,6 +84,8 @@
 						<select id="f-planner">
 							<option value="codex">Codex（架构、整体规划）</option>
 							<option value="claude">Claude</option>
+							<option value="gemini">Gemini</option>
+							<option value="agy-claude">Claude（Antigravity）</option>
 							<option value="dsh">DSH（便宜，但拆得可能粗糙）</option>
 						</select>
 					</label>

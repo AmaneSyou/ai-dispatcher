@@ -7,6 +7,7 @@ A local, Windows-based task dispatcher that splits coding work among three AI ag
 - **DSH** (DeepSeek Harness) — cheap, pay-per-token; handles simple, repetitive work.
 - **Claude** (Claude Code) — complex code, debugging, and code review.
 - **Codex** — architecture, hard problems, and breaking large tasks into small ones.
+- Optional: **Claude (API)** (an Anthropic API key, billed per use with spending caps), and **Gemini** / **Claude (Antigravity)** through Google Antigravity's `agy` CLI.
 
 Every task runs in its own isolated git worktree. The dispatcher checks the result automatically, can have a second AI review it, and **you** make the final call before anything lands in your project.
 
@@ -23,6 +24,17 @@ Every task runs in its own isolated git worktree. The dispatcher checks the resu
 - **Live safety audit** — every tool call is checked; writing outside the worktree, reading credentials, `git push`, privilege escalation, etc. stop the agent immediately.
 - **GUI** — a local web panel (opened as an Edge app window), tray icon, Windows notifications, custom background and transparency, and a built-in **Help** page with tutorials and an FAQ.
 
+## What's new in v0.3
+
+- **Claude (API)** agent: runs through the Claude Agent SDK with your Anthropic API key, with per-round and per-day USD caps. You can also make every Claude job in the dispatcher use the API key, keeping your subscription quota for yourself.
+- **Gemini** and **Claude (Antigravity)** agents through the `agy` CLI; each uses its own quota pool and can join the escalation chain or act as a reviewer.
+- Per task: choose who takes over when it fails (`add --escalate`), or turn off AI review (`add --no-review`).
+- Exit code 75 from an acceptance command means “needs a human”: the task comes straight to you without retry or escalation; `regate <id>` re-runs only the checks.
+- Read-only folders outside the worktree (`readRoots`): agents may read and run programs there; any write stops the agent.
+- Run lock: only one dispatcher processes the queue at a time.
+- Panel: live token counts while an agent runs, no restart needed after signing in to Claude / Codex, a Claude (API) quota card, and no duplicate windows.
+- Fewer false stops in the safety audit; `reject --reason-file` accepts multi-line feedback.
+
 ## Requirements
 
 | Required | Notes |
@@ -32,7 +44,7 @@ Every task runs in its own isolated git worktree. The dispatcher checks the resu
 | [Git for Windows](https://git-scm.com/download/win) | Each task works in its own git worktree |
 | DeepSeek Harness desktop app + a DeepSeek API key | The cheap main worker |
 
-Optional: Claude Code (Claude subscription), Codex (ChatGPT subscription), and pnpm / Rust / Python if your projects need them (installed into the program folder by `安装工具.ps1`, without touching system settings).
+Optional: Claude Code (Claude subscription), Codex (ChatGPT subscription), an Anthropic API key (saved alone as `<work folder>\secrets\anthropic.key`, plus a Python with `claude-agent-sdk`), Google Antigravity's `agy` CLI, and pnpm / Rust / Python if your projects need them (installed into the program folder by `安装工具.ps1`, without touching system settings).
 
 ## Quick start
 
@@ -53,7 +65,7 @@ The interface is currently in Simplified Chinese. The **帮助** (Help) tab expl
 
 ## Status
 
-v0.2. Windows only. Phone remote control is not implemented yet.
+v0.3. Windows only. Phone remote control is not implemented yet.
 
 ## License
 

@@ -79,6 +79,32 @@ test('Claude API Key 付费方式：只有付费模式才带 key，并限制每�
 	assert.equal(p.result.costUsd, 0.42);
 });
 
+test('Claude 一律用 API Key（apiOnly）：订阅充足也走 API、不看订阅；没 key 或到上限会停；不是 API Key 方式时不生效', () => {
+	const { cfg, store } = setup();
+	const soon = new Date(Date.now() + 3600_000).toISOString();
+	store.setAgentQuota('claude', { five_hour: { utilization: 0.1, resetsAt: soon } }, '测试');
+	Object.assign(cfg.agents.claude!, { usePaid: false, apiOnly: true, paidMethod: 'extra_usage' });
+	let d = dispatchState(cfg, store, 'claude');
+	assert.equal(d.block, null);
+	assert.equal(d.paidMode, false, '付费方式不是 API Key 时开关不生效，照常用订阅');
+
+	cfg.agents.claude!.paidMethod = 'api_key';
+	assert.match(dispatchState(cfg, store, 'claude').block ?? '', /只用 API 额度：.*没有找到 key 文件/);
+	fs.mkdirSync(path.join(cfg.workRoot, 'secrets'));
+	fs.writeFileSync(path.join(cfg.workRoot, 'secrets', 'anthropic.key'), 'sk-ant-x');
+	d = dispatchState(cfg, store, 'claude');
+	assert.equal(d.block, null);
+	assert.equal(d.paidMode, true, '订阅额度充足时也走 API');
+
+	store.setAgentQuota('claude', { five_hour: { utilization: 0.95, resetsAt: soon } }, '测试');
+	assert.equal(dispatchState(cfg, store, 'claude').paidMode, true, '订阅到了保留线也不影响');
+
+	const tid = store.createTask({ project: 'p', title: 't', spec: 's', allow: [], readonly: [], agent: 'claude', maxAttempts: 1 });
+	store.addAttempt(tid, 1, 'claude', 'x', true);
+	store.addAttempt(tid, 2, 'claude', 'x', true);
+	assert.match(dispatchState(cfg, store, 'claude').block ?? '', /只用 API 额度：付费模式今天已运行 2 轮，到达每日上限 2/);
+});
+
 test('Claude API Key 付费方式：没放 key 或今天花到上限都会停', () => {
 	const { cfg, store } = setup();
 	Object.assign(cfg.agents.claude!, { paidMethod: 'api_key', paidDailyMaxUsd: 1 });

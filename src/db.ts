@@ -84,6 +84,10 @@ export type Task = {
 	feedback_by: string | null;
 	// 导出补丁 / 推送到你仓库的记录（JSON）
 	export_info: string | null;
+	// 1 = 这个任务不要 AI 复核（派单的人自己复查），不管设置里开没开复核
+	no_review: number;
+	// 这个任务没过时依次交给谁（不含起始的代理）；null = 按设置里的升级顺序，[] = 谁也不交、停下交给你
+	escalate: string[] | null;
 	last_report: string | null;
 	reason: string | null;
 	created_at: string;
@@ -184,6 +188,7 @@ function toTask(r: Row): Task {
 		subagent_limits: JSON.parse(String(r.subagent_limits ?? '{}')),
 		depends_on: JSON.parse(String(r.depends_on ?? '[]')),
 		child_subagent_limits: JSON.parse(String(r.child_subagent_limits ?? '{}')),
+		escalate: r.escalate == null ? null : JSON.parse(String(r.escalate)),
 		kind: String(r.kind ?? 'task'),
 	};
 }
@@ -219,6 +224,8 @@ const UPDATABLE = new Set([
 	'review_rounds',
 	'feedback_by',
 	'export_info',
+	'no_review',
+	'escalate',
 	'last_report',
 	'reason',
 ]);
@@ -265,6 +272,8 @@ export class Store {
 			['review_rounds', 'integer not null default 0'],
 			['feedback_by', 'text'],
 			['export_info', 'text'],
+			['no_review', 'integer not null default 0'],
+			['escalate', 'text'],
 		]) {
 			if (!cols.has(col)) this.db.exec(`alter table tasks add column ${col} ${ddl}`);
 		}
@@ -338,7 +347,12 @@ export class Store {
 
 	// 今天付费模式下真实花掉的美元（Claude api_key 方式才有）
 	paidCostToday(agent: string): number {
-		const r = this.db.prepare('select coalesce(sum(cost_usd), 0) as c from attempts where agent = ? and paid = 1 and started_at >= ?').get(agent, localMidnightIso()) as Row;
+		return this.paidCostSince(agent, localMidnightIso());
+	}
+
+	// 某个时间以来付费模式下花掉的美元（API 额度估算剩余用）
+	paidCostSince(agent: string, sinceIso: string): number {
+		const r = this.db.prepare('select coalesce(sum(cost_usd), 0) as c from attempts where agent = ? and paid = 1 and started_at >= ?').get(agent, sinceIso) as Row;
 		return Number(r.c);
 	}
 
@@ -365,14 +379,29 @@ export class Store {
 		agent: string;
 		maxAttempts: number;
 		subagentLimits?: Record<string, number>;
+		noReview?: boolean;
+		escalate?: string[] | null;
 	}): number {
 		const ts = nowIso();
 		const r = this.db
 			.prepare(
-				`insert into tasks (project, title, spec, allow, readonly, agent, status, max_attempts, subagent_limits, created_at, updated_at)
-				 values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+				`insert into tasks (project, title, spec, allow, readonly, agent, status, max_attempts, subagent_limits, no_review, escalate, created_at, updated_at)
+				 values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
 			)
-			.run(t.project, t.title, t.spec, JSON.stringify(t.allow), JSON.stringify(t.readonly), t.agent, t.maxAttempts, JSON.stringify(t.subagentLimits ?? {}), ts, ts);
+			.run(
+				t.project,
+				t.title,
+				t.spec,
+				JSON.stringify(t.allow),
+				JSON.stringify(t.readonly),
+				t.agent,
+				t.maxAttempts,
+				JSON.stringify(t.subagentLimits ?? {}),
+				t.noReview ? 1 : 0,
+				t.escalate == null ? null : JSON.stringify(t.escalate),
+				ts,
+				ts,
+			);
 		return Number(r.lastInsertRowid);
 	}
 
@@ -457,6 +486,13 @@ export class Store {
 				`update attempts set ended_at = ?, outcome = ?, error_code = ?, tokens_in = ?, tokens_out = ?, tokens_cache_read = ?, tokens_cache_write = ?, cost_usd = ?, final_text = ? where id = ?`,
 			)
 			.run(nowIso(), f.outcome, f.errorCode ?? null, f.tokensIn, f.tokensOut, f.tokensCacheRead, f.tokensCacheWrite ?? 0, f.costUsd ?? null, f.finalText, id);
+	}
+
+	// 跑的过程中写入到目前为止的用量，面板每 3 秒刷新就能看到；只改还没结束的那一轮（结束时 finishAttempt 写最终数）
+	updateAttemptUsage(id: number, u: { tokensIn: number; tokensOut: number; tokensCacheRead: number; tokensCacheWrite: number }): void {
+		this.db
+			.prepare('update attempts set tokens_in = ?, tokens_out = ?, tokens_cache_read = ?, tokens_cache_write = ? where id = ? and ended_at is null')
+			.run(u.tokensIn, u.tokensOut, u.tokensCacheRead, u.tokensCacheWrite, id);
 	}
 
 	setAttemptLog(attemptId: number, logPath: string): void {

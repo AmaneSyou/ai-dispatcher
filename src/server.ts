@@ -1,16 +1,22 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { acceptTask, addTask, archiveTasks, cancelTask, createDemo, rejectTask, retryTask, runChecks, saveProject } from './actions.ts';
-import type { AgentName, Config } from './config.ts';
-import { CODE_ROOT, DEFAULT_CLAUDE_KEY_FILE, DEFAULT_ESCALATION, DEFAULT_PAID_USD_PER_DAY, DEFAULT_PAID_USD_PER_RUN, DEFAULT_PROTECTED, appearanceOf, notifyOf, reviewOf, saveConfig, triageOf } from './config.ts';
+import { acceptTask, addTask, archiveTasks, cancelTask, createDemo, parseEscalate, rejectTask, retryTask, runChecks, saveProject } from './actions.ts';
+import type { AgentName, Config, JudgeAgent } from './config.ts';
+import {
+	DEFAULT_CLAUDE_API_USD_PER_DAY,
+	DEFAULT_CLAUDE_API_USD_PER_RUN,
+	DEFAULT_CREDIT_CYCLE_DAY,
+	DEFAULT_MONTHLY_CREDIT_USD,
+} from './config.ts';
+import { CODE_ROOT, DEFAULT_CLAUDE_KEY_FILE, DEFAULT_ESCALATION, DEFAULT_PAID_USD_PER_DAY, DEFAULT_PAID_USD_PER_RUN, DEFAULT_PROTECTED, AGY_AGENTS, JUDGE_AGENTS, appearanceOf, notifyOf, reviewOf, saveConfig, triageOf } from './config.ts';
 import type { Store } from './db.ts';
 import { mergeTask, redoOnLatest, undoMerge } from './merge.ts';
 import { approvePlan } from './plan.ts';
 import { exportPatch, exportPlan, pushToUpstream } from './export.ts';
 import { AppearanceError, applyAppearance, backgroundPath, backgroundType, removeBackground, saveBackground } from './appearance.ts';
-import { allModels, CLAUDE_EFFORTS, refreshDshModels } from './models.ts';
-import { DEFAULT_GUARD, DEFAULT_PAID_DAILY_RUNS, dispatchState, quotaFor } from './quota.ts';
+import { allModels, CLAUDE_EFFORTS, refreshDshModels, refreshGeminiModels } from './models.ts';
+import { creditState, DEFAULT_GUARD, DEFAULT_PAID_DAILY_RUNS, dispatchState, quotaFor } from './quota.ts';
 import type { Runner } from './runner.ts';
 
 export type AppContext = {
@@ -35,7 +41,7 @@ const STATIC: Record<string, string> = {
 	// 帮助页内容（纯说明文字，不含任何数据）
 	'/help.html': 'text/html; charset=utf-8',
 };
-const AGENTS: AgentName[] = ['dsh', 'claude', 'codex'];
+const AGENTS: AgentName[] = ['dsh', 'claude', 'codex', 'gemini', 'agy-claude'];
 
 class HttpError extends Error {
 	status: number;
@@ -94,13 +100,15 @@ export function applySettings(cfg: Config, body: any): void {
 		cfg.agents.dsh.dailyTokenBudget = int(a.dsh.dailyTokenBudget, 0, 1_000_000_000, 'DSH 每日 token 预算');
 		cfg.agents.dsh.model = modelOf(a.dsh.model, 'DSH');
 	}
-	for (const name of ['claude', 'codex'] as const) {
+	for (const name of ['claude', 'codex', 'gemini', 'agy-claude'] as const) {
 		const v = a[name];
 		if (!v) continue;
 		const cur = cfg.agents[name] ?? { enabled: false, concurrency: 1, maxAttempts: 1, timeoutMinutes: 30 };
 		const model = modelOf(v.model, name) ?? '';
+		// Claude（Antigravity）填了 Gemini 模型会扣 Gemini 那组额度、额度保护却看 Claude 组，所以不让保存
+		if (name === 'agy-claude' && model && !/^claude/i.test(model)) throw new HttpError(400, `Claude（Antigravity）只能选 Claude 模型（${model} 不是）`);
 		const effort = String(v.effort ?? '').trim();
-		const efforts = name === 'claude' ? CLAUDE_EFFORTS : [...CLAUDE_EFFORTS, 'minimal', 'ultra'];
+		const efforts = name === 'codex' ? [...CLAUDE_EFFORTS, 'minimal', 'ultra'] : CLAUDE_EFFORTS;
 		if (effort && !efforts.includes(effort)) throw new HttpError(400, `${name} 思考强度无效`);
 		cfg.agents[name] = {
 			...cur,
@@ -111,7 +119,8 @@ export function applySettings(cfg: Config, body: any): void {
 			quotaPauseMinutes: int(v.quotaPauseMinutes ?? cur.quotaPauseMinutes ?? 30, 5, 600, `${name} 额度暂停时长`),
 			model: model || undefined,
 			effort: effort || undefined,
-			usePaid: Boolean(v.usePaid ?? cur.usePaid),
+			// Antigravity 的两家没有付费模式：额度到保留线就停，不能越过保留线继续派
+			usePaid: (AGY_AGENTS as readonly string[]).includes(name) ? false : Boolean(v.usePaid ?? cur.usePaid),
 			paidDailyMaxRuns: int(v.paidDailyMaxRuns ?? cur.paidDailyMaxRuns ?? DEFAULT_PAID_DAILY_RUNS, 1, 200, `${name} 付费模式每日上限`),
 		};
 		if (name === 'claude') {
@@ -126,6 +135,7 @@ export function applySettings(cfg: Config, body: any): void {
 			c.paidMethod = method as 'extra_usage' | 'api_key';
 			c.paidMaxUsdPerRun = money(v.paidMaxUsdPerRun ?? cur.paidMaxUsdPerRun ?? DEFAULT_PAID_USD_PER_RUN, 0.1, 100, '每轮最多花费');
 			c.paidDailyMaxUsd = money(v.paidDailyMaxUsd ?? cur.paidDailyMaxUsd ?? DEFAULT_PAID_USD_PER_DAY, 0.5, 10000, '每天最多花费');
+			c.apiOnly = Boolean(v.apiOnly ?? cur.apiOnly);
 		}
 		if (name === 'codex') {
 			const floor = Number(v.paidMinBalance ?? cur.paidMinBalance ?? 0);
@@ -133,18 +143,45 @@ export function applySettings(cfg: Config, body: any): void {
 			cfg.agents.codex!.paidMinBalance = floor;
 		}
 	}
+	// Claude（API）：额度估算用的设置。余额校准填了新数就记下填的时间；清空 = 不校准
+	const capi = a['claude-api'];
+	if (capi && cfg.agents['claude-api']) {
+		const c = cfg.agents['claude-api'];
+		const usd = (x: unknown, min: number, max: number, label: string) => {
+			const n = Number(x);
+			if (!Number.isFinite(n) || n < min || n > max) throw new HttpError(400, `${label}必须在 ${min}～${max} 美元之间`);
+			return Math.round(n * 100) / 100;
+		};
+		if (capi.monthlyCreditUsd !== undefined) c.monthlyCreditUsd = usd(capi.monthlyCreditUsd, 0, 100000, '每期 API 额度');
+		if (capi.creditCycleDay !== undefined) c.creditCycleDay = int(capi.creditCycleDay, 1, 28, '每月几号发额度');
+		if (capi.dailyMaxUsd !== undefined) c.dailyMaxUsd = usd(capi.dailyMaxUsd, 0.5, 10000, 'Claude（API）每天最多花费');
+		if (capi.maxUsdPerRun !== undefined) c.maxUsdPerRun = usd(capi.maxUsdPerRun, 0.1, 100, 'Claude（API）每轮最多花费');
+		if (capi.creditBalanceUsd !== undefined) {
+			const raw = capi.creditBalanceUsd;
+			if (raw === null || String(raw).trim() === '') {
+				c.creditBalanceUsd = null;
+				c.creditBalanceAt = null;
+			} else {
+				const v = usd(raw, 0, 100000, 'Console 上的余额');
+				if (v !== c.creditBalanceUsd) {
+					c.creditBalanceUsd = v;
+					c.creditBalanceAt = new Date().toISOString();
+				}
+			}
+		}
+	}
 	if (body?.takeover !== undefined) cfg.takeover = Boolean(body.takeover);
 	if (body?.triage) {
 		const agent = String(body.triage.agent);
-		if (!['codex', 'claude'].includes(agent)) throw new HttpError(400, '判断难度只能选 Codex 或 Claude');
-		cfg.triage = { agent: agent as 'codex' | 'claude', dshFallback: Boolean(body.triage.dshFallback) };
+		if (!(JUDGE_AGENTS as string[]).includes(agent)) throw new HttpError(400, '判断难度只能选 Codex、Claude、Claude（Antigravity）或 Gemini');
+		cfg.triage = { agent: agent as JudgeAgent, dshFallback: Boolean(body.triage.dshFallback) };
 	}
 	if (body?.review) {
 		const agent = String(body.review.agent);
 		const scope = String(body.review.scope);
-		if (!['codex', 'claude'].includes(agent)) throw new HttpError(400, '复核只能选 Codex 或 Claude');
+		if (!(JUDGE_AGENTS as string[]).includes(agent)) throw new HttpError(400, '复核只能选 Codex、Claude、Claude（Antigravity）或 Gemini');
 		if (!['dsh', 'all'].includes(scope)) throw new HttpError(400, '复核范围无效');
-		cfg.review = { enabled: Boolean(body.review.enabled), agent: agent as 'codex' | 'claude', fallback: Boolean(body.review.fallback), scope: scope as 'dsh' | 'all', maxFixRounds: int(body.review.maxFixRounds, 0, 3, '复核返工次数') };
+		cfg.review = { enabled: Boolean(body.review.enabled), agent: agent as JudgeAgent, fallback: Boolean(body.review.fallback), scope: scope as 'dsh' | 'all', maxFixRounds: int(body.review.maxFixRounds, 0, 3, '复核返工次数') };
 	}
 	if (body?.notify) {
 		const n = body.notify;
@@ -153,7 +190,7 @@ export function applySettings(cfg: Config, body: any): void {
 	if (body?.escalation) {
 		const chain = (body.escalation as unknown[]).map(String);
 		if (!chain.length || chain.some((x) => !AGENTS.includes(x as AgentName)) || new Set(chain).size !== chain.length) {
-			throw new HttpError(400, '升级顺序只能包含 dsh / claude / codex，且不能重复');
+			throw new HttpError(400, '升级顺序只能包含 dsh / claude / codex / gemini / agy-claude，且不能重复');
 		}
 		cfg.escalation = chain as AgentName[];
 	}
@@ -166,7 +203,7 @@ export function applySettings(cfg: Config, body: any): void {
 }
 
 export function publicConfig(cfg: Config) {
-	const pick = (name: 'claude' | 'codex') => {
+	const pick = (name: 'claude' | 'codex' | 'gemini' | 'agy-claude') => {
 		const v = cfg.agents[name];
 		return {
 			enabled: v?.enabled ?? false,
@@ -182,6 +219,7 @@ export function publicConfig(cfg: Config) {
 			paidMethod: v?.paidMethod ?? 'extra_usage',
 			paidMaxUsdPerRun: v?.paidMaxUsdPerRun ?? DEFAULT_PAID_USD_PER_RUN,
 			paidDailyMaxUsd: v?.paidDailyMaxUsd ?? DEFAULT_PAID_USD_PER_DAY,
+			apiOnly: Boolean(v?.apiOnly),
 			// 只告诉面板 key 文件在不在，不读内容
 			keyFile: path.join(cfg.workRoot, v?.apiKeyFile ?? DEFAULT_CLAUDE_KEY_FILE),
 			keyPresent: fs.existsSync(path.join(cfg.workRoot, v?.apiKeyFile ?? DEFAULT_CLAUDE_KEY_FILE)),
@@ -194,6 +232,18 @@ export function publicConfig(cfg: Config) {
 			dsh: { concurrency: d.concurrency, maxAttempts: d.maxAttempts, timeoutMinutes: d.timeoutMinutes, dailyTokenBudget: d.dailyTokenBudget, model: d.model ?? '' },
 			claude: pick('claude'),
 			codex: pick('codex'),
+			gemini: pick('gemini'),
+			'agy-claude': pick('agy-claude'),
+			'claude-api': cfg.agents['claude-api']
+				? {
+						monthlyCreditUsd: cfg.agents['claude-api'].monthlyCreditUsd ?? DEFAULT_MONTHLY_CREDIT_USD,
+						creditCycleDay: cfg.agents['claude-api'].creditCycleDay ?? DEFAULT_CREDIT_CYCLE_DAY,
+						creditBalanceUsd: cfg.agents['claude-api'].creditBalanceUsd ?? null,
+						creditBalanceAt: cfg.agents['claude-api'].creditBalanceAt ?? null,
+						dailyMaxUsd: cfg.agents['claude-api'].dailyMaxUsd ?? DEFAULT_CLAUDE_API_USD_PER_DAY,
+						maxUsdPerRun: cfg.agents['claude-api'].maxUsdPerRun ?? DEFAULT_CLAUDE_API_USD_PER_RUN,
+					}
+				: null,
 		},
 		escalation: cfg.escalation ?? DEFAULT_ESCALATION,
 		takeover: cfg.takeover !== false,
@@ -238,7 +288,8 @@ function state(ctx: AppContext) {
 			const quota = quotaFor(name, store);
 			const enabled = name === 'dsh' || Boolean(cfg.agents[name]?.enabled);
 			const d = dispatchState(cfg, store, name);
-			const ac = name === 'dsh' ? null : cfg.agents[name];
+			// Gemini 没有付费模式，不显示付费额度那一行
+			const ac = name === 'dsh' || (AGY_AGENTS as readonly string[]).includes(name) ? null : cfg.agents[name];
 			return {
 				name,
 				enabled,
@@ -252,7 +303,7 @@ function state(ctx: AppContext) {
 				paidMode: d.paidMode,
 				paid: ac
 					? {
-							enabled: Boolean(ac.usePaid),
+							enabled: Boolean(ac.usePaid || (name === 'claude' && ac.apiOnly && ac.paidMethod === 'api_key')),
 							runsToday: d.paidRunsToday,
 							cap: ac.paidDailyMaxRuns ?? DEFAULT_PAID_DAILY_RUNS,
 							method: name === 'claude' ? (ac.paidMethod ?? 'extra_usage') : 'credits',
@@ -263,6 +314,17 @@ function state(ctx: AppContext) {
 				running: ctx.runner ? ctx.runner.activeCount(name) : 0,
 			};
 		}),
+		// Claude（API）的促销额度：调度器和登记过账本的程序花了多少、估计还剩多少（余额以 Console 为准）
+		apiCredit: cfg.agents['claude-api']
+			? {
+					enabled: Boolean(cfg.agents['claude-api'].enabled),
+					available: status.available.includes('claude-api'),
+					skipped: status.skipped.find((s) => s.startsWith('claude-api')) ?? null,
+					block: dispatchState(cfg, store, 'claude-api').block,
+					running: ctx.runner ? ctx.runner.activeCount('claude-api') : 0,
+					...creditState(cfg, store),
+				}
+			: null,
 	};
 }
 
@@ -351,6 +413,8 @@ export async function handle(ctx: AppContext, req: http.IncomingMessage, res: ht
 				maxAttempts: body.maxAttempts ? Number(body.maxAttempts) : undefined,
 				subagentLimits: body.subagents && typeof body.subagents === 'object' ? Object.fromEntries(Object.entries(body.subagents).map(([k, v]) => [String(k), Number(v)])) : {},
 				split: body.split && typeof body.split === 'object' ? { childAgent: body.split.childAgent ? String(body.split.childAgent) : undefined, autoMerge: body.split.autoMerge === true } : undefined,
+				noReview: body.noReview === true,
+				escalate: Array.isArray(body.escalate) ? body.escalate.map(String) : parseEscalate(body.escalate == null ? null : String(body.escalate)),
 			});
 			ctx.runner?.tick();
 			return send(res, 200, { id, message: `已加入队列：#${id}` });
@@ -434,7 +498,7 @@ export async function handle(ctx: AppContext, req: http.IncomingMessage, res: ht
 		}
 		if (p === '/api/check') return send(res, 200, { items: runChecks(cfg) });
 		if (p === '/api/quota/refresh') {
-			// Codex 的额度每次读取都是最新的会话记录，这里只需要刷新 Claude
+			// Codex 的额度每次读取都是最新的会话记录，这里刷新 Claude 和 Gemini
 			const msg = ctx.refreshQuota ? await ctx.refreshQuota() : '当前模式不支持刷新';
 			ctx.runner?.tick();
 			return send(res, 200, { message: `${msg}；Codex 额度读取的是最新会话记录` });
@@ -447,8 +511,21 @@ export async function handle(ctx: AppContext, req: http.IncomingMessage, res: ht
 			} catch (e) {
 				error = e instanceof Error ? e.message : String(e);
 			}
+			// Gemini 的列表由 agy models 查（不调用模型）；查不到时保留旧列表，原因写在列表上
+			let gemError: string | undefined;
+			if (cfg.agents.gemini?.enabled || cfg.agents['agy-claude']?.enabled) {
+				try {
+					await refreshGeminiModels(cfg);
+				} catch (e) {
+					gemError = e instanceof Error ? e.message : String(e);
+				}
+			}
 			const models = allModels(cfg);
 			if (error) models.dsh.error = error;
+			if (gemError) {
+				models.gemini.error = gemError;
+				models['agy-claude'].error = gemError;
+			}
 			return send(res, 200, { ...models, message: error ? `已刷新（DSH 列表获取失败：${error}）` : '模型列表已刷新' });
 		}
 		if (p === '/api/demo') return send(res, 200, { message: await createDemo(cfg) });

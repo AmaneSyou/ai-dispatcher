@@ -64,7 +64,18 @@ function Agent-Down($a) {
 	return ''
 }
 
-$AGENT_NAME = @{ dsh = 'DSH'; claude = 'Claude'; codex = 'Codex' }
+# 只按“哪一类原因”判断有没有变化：原因文字里的剩余百分比、重置时间每次刷新额度都可能变一点，
+# 按文字比较会每 5 分钟弹一次“暂停派发”（11-30 用户反馈）。同一类原因只在第一次进入时提示一次
+function Agent-DownKind($a) {
+	if (-not $a.enabled) { return '' }
+	if ($a.pause) { return 'pause' }
+	if ($a.block) { return 'block' }
+	if ($a.name -ne 'dsh' -and -not $a.available) { return 'unavailable' }
+	if ($a.name -eq 'dsh' -and $a.budget -gt 0 -and ($a.usage.tokensIn + $a.usage.tokensOut) -ge $a.budget) { return 'budget' }
+	return ''
+}
+
+$AGENT_NAME = @{ dsh = 'DSH'; claude = 'Claude'; codex = 'Codex'; gemini = 'Gemini'; 'agy-claude' = 'Claude（Antigravity）' }
 
 # 新式通知（会留在通知中心）：Windows 按“应用 ID”显示名字和图标，所以在你的用户注册表里登记一个
 # “AI 调度器”。只写 HKCU 下这一项，不碰别的；撤销用：node src\cli.ts notify-off
@@ -144,14 +155,14 @@ $timer.add_Tick({
 			$script:seen[$key] = $t.status
 		}
 		foreach ($a in $s.agents) {
-			$why = Agent-Down $a
+			$kind = Agent-DownKind $a
 			$prev = $script:down[$a.name]
-			if (-not $script:first -and $n.agentDown -and $prev -ne $why) {
+			if (-not $script:first -and $n.agentDown -and $prev -ne $kind) {
 				$nm = $AGENT_NAME[$a.name]
-				if ($why) { [void]$msgs.Add("$nm 暂停派发：$why"); $warn = $true }
+				if ($kind) { [void]$msgs.Add("$nm 暂停派发：$(Agent-Down $a)"); $warn = $true }
 				elseif ($prev) { [void]$msgs.Add("$nm 恢复可用") }
 			}
-			$script:down[$a.name] = $why
+			$script:down[$a.name] = $kind
 		}
 		if ($msgs.Count -eq 1) {
 			$lines = ([string]$msgs[0]) -split "`n", 2

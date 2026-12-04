@@ -108,6 +108,8 @@ export function classifyErrorText(text: string): string | null {
 	if (/model[^\n]{0,60}(not found|does not exist|not exist|not supported|unsupported|unknown|invalid|deprecated|no longer|not available)|(unknown|invalid|unsupported) model|model_not_found|issue with the selected model|selected model[^\n]{0,80}may not exist|模型[^\n]{0,10}(不存在|不可用|已下线)/i.test(text)) return 'MODEL_UNAVAILABLE';
 	// 续聊时会话找不到或绑定了别的目录（DSH 实测：session "…" was recorded in "<旧目录>", not "<新目录>"）
 	if (/was recorded in|no conversation found|session[^\n]{0,60}(not found|does not exist|unknown)|unknown session|no rollout found|thread[^\n]{0,30}not found/i.test(text)) return 'SESSION_INVALID';
+	// API Key 余额不够（Anthropic：“Credit balance is too low”）：要你充值或换方式，不是 AI 的错，也不是等一会儿就好的额度窗口
+	if (/credit balance|insufficient (?:credit|balance|funds)/i.test(text)) return 'INSUFFICIENT_BALANCE';
 	if (/usage limit|limit reached|hit your limit|rate.?limit|quota|too many requests|status(?: code)?:? ?429/i.test(text)) return 'QUOTA_EXHAUSTED';
 	if (/not logged in|please run \/login|log ?in again|unauthori[sz]ed|authentication|invalid api key|status(?: code)?:? ?401/i.test(text)) return 'UNAUTHORIZED';
 	if (/ENOTFOUND|ECONNRESET|ETIMEDOUT|network error|socket hang up|stream disconnected/i.test(text)) return 'NETWORK';

@@ -16,6 +16,9 @@ export type ProjectConfig = {
 	// 这里写一条在沙盒里能跑的自查命令，免得 worker 浪费 token 去摸索
 	selfCheck?: string;
 	protected?: string[];
+	// 工作区以外允许 AI 只读的目录（绝对路径，例如项目的资料、游戏文件）：读不算越界，写入一律终止。
+	// 敏感目录（凭据、调度器自己）即使写在这里也照样拦
+	readRoots?: string[];
 	// 同步目标：你自己的仓库（本机路径或远程地址）和要基于的分支；“推送”时改动会推到它的新分支 dispatcher/task-<编号>
 	upstream?: { repo: string; branch: string };
 	maxFilesChanged?: number;
@@ -58,20 +61,62 @@ export type CliAgentConfig = {
 	paidDailyMaxUsd?: number;
 	// 仅 Claude api_key：key 文件（相对 workRoot），默认 secrets\anthropic.key
 	apiKeyFile?: string;
+	// 仅 Claude + api_key：调度器里的 Claude 一律用 API Key，不看也不占订阅额度（订阅全部留给你自己用）；
+	// 仍受每日轮数和每日美元上限约束。不需要另开 usePaid
+	apiOnly?: boolean;
 };
 
 export const DEFAULT_CLAUDE_KEY_FILE = 'secrets\\anthropic.key';
 export const DEFAULT_PAID_USD_PER_RUN = 2;
 export const DEFAULT_PAID_USD_PER_DAY = 20;
 
-export type AgentName = 'dsh' | 'claude' | 'codex';
+// Claude（API）：用 Anthropic API Key 经 Claude Agent SDK 运行（scripts\claude_api_worker.py），按 API 计费。
+// 和上面的 claude（Claude Code 命令行）分开：Max 送的促销 API 额度适用于 Agent SDK，不适用于 Claude Code（2026-11-30 查实）
+export type ClaudeApiConfig = {
+	enabled: boolean;
+	// 装了 claude-agent-sdk 的 Python（venv 里的 python.exe）
+	python: string;
+	concurrency: number;
+	maxAttempts: number;
+	timeoutMinutes: number;
+	model?: string;
+	effort?: string;
+	// 每轮最多花多少美元（交给 SDK 的 max_budget_usd，到了就停）、每天最多花多少美元（到了就不再派）
+	maxUsdPerRun?: number;
+	dailyMaxUsd?: number;
+	// key 文件（相对 workRoot），默认和 claude 的付费模式共用 secrets\anthropic.key
+	apiKeyFile?: string;
+	// 只给测试用：换掉 scripts\claude_api_worker.py
+	worker?: string;
+	// API 额度（面板估算剩余用；普通 API key 查不到余额）：每期多少美元、每月几号开始新一期
+	monthlyCreditUsd?: number;
+	creditCycleDay?: number;
+	// 用户从 Console 抄来的余额和抄的时间：有就从这个数往下减（比“每期总额 − 记录”准）
+	creditBalanceUsd?: number | null;
+	creditBalanceAt?: string | null;
+	// 别的程序记的花费账本（每行 {"ts": ISO, "usd": 数字}），默认是桌面「Claude对话(API额度)」的
+	creditLedgers?: string[];
+};
+export const DEFAULT_CLAUDE_API_USD_PER_RUN = 3;
+export const DEFAULT_CLAUDE_API_USD_PER_DAY = 10;
+export const DEFAULT_MONTHLY_CREDIT_USD = 100;
+export const DEFAULT_CREDIT_CYCLE_DAY = 16;
+export const DEFAULT_CREDIT_LEDGERS = ['%LOCALAPPDATA%\\agent-chat\\costs.jsonl'];
+
+export type AgentName = 'dsh' | 'claude' | 'codex' | 'gemini' | 'agy-claude' | 'claude-api';
+// 每个任务可以单独指定“没过时依次交给谁”（--escalate），能选的代理
+export const ESCALATE_AGENTS = ['dsh', 'claude', 'codex', 'gemini', 'agy-claude', 'claude-api'] as const;
+// 通过 Antigravity 命令行 agy 运行的两家：同一个程序、同一套限制，各用各的额度组
+export const AGY_AGENTS = ['gemini', 'agy-claude'] as const;
 
 export type Config = {
 	workRoot: string;
 	git: string;
 	dashboard: { host: string; port: number };
-	agents: { dsh: DshConfig; claude?: CliAgentConfig; codex?: CliAgentConfig };
-	// 某个代理用完轮次仍未通过时，按这个顺序交给下一个；走到头就交给人
+	// gemini：Google Antigravity 的命令行 agy，定位和 Codex 一样（架构、疑难问题），用 Antigravity 的 Gemini 额度组。
+	// agy-claude：同一个 agy 里的 Claude，用 Antigravity 另一组额度（agy usage 里叫“Claude and GPT models”，GPT 已下架），和 Claude 订阅无关
+	agents: { dsh: DshConfig; claude?: CliAgentConfig; codex?: CliAgentConfig; gemini?: CliAgentConfig; 'agy-claude'?: CliAgentConfig; 'claude-api'?: ClaudeApiConfig };
+	// 某个代理用完轮次仍未通过时，按这个顺序交给下一个；走到头就交给人（任务自己指定了 escalate 时以任务为准）
 	escalation?: AgentName[];
 	// Claude / Codex 的订阅额度剩余降到这个比例时不再自动派发，这部分留给你自己用
 	quotaGuard?: { fiveHourReservePercent: number; weeklyReservePercent: number };
@@ -94,10 +139,15 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = { background: null, panelOpa
 export const appearanceOf = (cfg: Config): AppearanceConfig => ({ ...DEFAULT_APPEARANCE, ...(cfg.appearance ?? {}) });
 
 // 判断难度：agent 没额度就换另一家；两家都没有时 dshFallback 决定是否让 DSH 自己判断
-export type TriageConfig = { agent: 'codex' | 'claude'; dshFallback: boolean };
+export type JudgeAgent = 'codex' | 'claude' | 'gemini' | 'agy-claude';
+// 判断难度可以选的几家，也是选的那家没额度时换人的顺序（以前只有 Codex → Claude，新加的排在后面）
+export const JUDGE_AGENTS: JudgeAgent[] = ['codex', 'claude', 'agy-claude', 'gemini'];
+// 复核换人的顺序（以前 Claude ↔ Codex 互换，新加的排在后面）；复核者不会复核自己做的
+export const REVIEW_ORDER: JudgeAgent[] = ['claude', 'codex', 'agy-claude', 'gemini'];
+export type TriageConfig = { agent: JudgeAgent; dshFallback: boolean };
 // 复核：scope = dsh 只复核 DSH 做的；all 全部复核（复核者不会复核自己做的）。
 // fallback：复核者没额度时换另一家；都没有就不复核，直接交给你并写明
-export type ReviewConfig = { enabled: boolean; agent: 'claude' | 'codex'; fallback: boolean; scope: 'dsh' | 'all'; maxFixRounds: number };
+export type ReviewConfig = { enabled: boolean; agent: JudgeAgent; fallback: boolean; scope: 'dsh' | 'all'; maxFixRounds: number };
 export type NotifyConfig = { passed: boolean; needsHuman: boolean; planned: boolean; done: boolean; agentDown: boolean };
 
 export const DEFAULT_TRIAGE: TriageConfig = { agent: 'codex', dshFallback: true };
@@ -129,6 +179,7 @@ export const DEFAULT_PROTECTED = [
 	'**/.dsh/**',
 	'**/.codex/**',
 	'**/.claude/**',
+	'**/.gemini/**',
 	// Rust：构建脚本在编译时执行；.cargo 里能设 rustc 包装程序；工具链文件能指向任意程序
 	'**/build.rs',
 	'**/.cargo/**',
@@ -198,6 +249,8 @@ export function sensitiveDirs(cfg: Config): string[] {
 	return [
 		path.join(home, '.codex'),
 		path.join(home, '.claude'),
+		// Antigravity（Gemini）的登录信息、设置和会话记录
+		path.join(home, '.gemini'),
 		path.join(home, '.dsh'),
 		path.join(home, '.ssh'),
 		path.join(home, '.aws'),

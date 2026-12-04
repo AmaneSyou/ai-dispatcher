@@ -2,11 +2,14 @@
 // - Claude：别名（fable / opus / sonnet / haiku）始终指向该系列最新版，再加上账号缓存里的额外选项
 // - Codex：Codex App 维护的 ~/.codex/models_cache.json
 // - DSH：DeepSeek 官方 GET /models（不消耗 token），结果缓存在工作区，面板可手动刷新
+// - Gemini：agy models（Antigravity 命令行，不调用模型），结果缓存在工作区，面板可手动刷新
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { readKey } from './adapters/dsh.ts';
+import { readKey, workerEnv } from './adapters/dsh.ts';
+import { resolveGemini } from './adapters/resolve.ts';
 import type { Config } from './config.ts';
+import { run } from './util.ts';
 
 export type ModelOption = { value: string; label: string; description?: string; efforts?: string[] };
 export type AgentModels = { options: ModelOption[]; updatedAt?: string; source: string; error?: string };
@@ -91,6 +94,45 @@ export async function refreshDshModels(cfg: Config): Promise<AgentModels> {
 	return dshModels(cfg);
 }
 
+function geminiCacheFile(cfg: Config): string {
+	return path.join(cfg.workRoot, 'model-cache-gemini.json');
+}
+
+// agy models 的输出（2026-12-02 实测）：第一行 “Fetching available models...”，之后每行 “模型名<TAB>显示名”，
+// 例如 gemini-4-hydrogen-high<TAB>Gemini 4 Hydrogen (High)。思考强度已经写在模型名里
+export function parseAgyModels(text: string): ModelOption[] {
+	const out: ModelOption[] = [];
+	for (const line of text.split(/\r?\n/)) {
+		const [id, label] = line.split('\t').map((x) => x?.trim());
+		if (!id || !label || !/^[\w.:-]{1,60}$/.test(id) || out.some((o) => o.value === id)) continue;
+		out.push({ value: id, label, description: '思考强度已经写在模型名里（Low / Medium / High…），下面的“思考强度”一般留空' });
+	}
+	return out;
+}
+
+// 同一份 agy models 列表分给两家：claude 开头的归 agy-claude（用 Antigravity 的另一组额度），gemini 开头的归 gemini
+function agyModels(cfg: Config, claudeSide: boolean): AgentModels {
+	const c = readJson(geminiCacheFile(cfg));
+	const all: ModelOption[] = Array.isArray(c?.options) ? c.options : [];
+	// 两边都只收自己那家的模型；别的名字（例如已下架的 GPT-OSS）哪边都不放
+	const options = all.filter((o) => (claudeSide ? /^claude/i : /^gemini/i).test(o.value));
+	if (options.length) return { options, updatedAt: c.updatedAt, source: 'agy models（Antigravity 账号可用的模型）' };
+	return { options: [], source: '还没查过（启用后点“刷新模型列表”，用 agy models 获取）' };
+}
+export const geminiModels = (cfg: Config): AgentModels => agyModels(cfg, false);
+export const agyClaudeModels = (cfg: Config): AgentModels => agyModels(cfg, true);
+
+// 只列模型，不调用模型、不花额度
+export async function refreshGeminiModels(cfg: Config): Promise<AgentModels> {
+	const exe = resolveGemini((cfg.agents.gemini ?? cfg.agents['agy-claude'])?.command);
+	if (!exe || !fs.existsSync(exe)) throw new Error('找不到 agy.exe（Antigravity 命令行）');
+	const r = await run(exe, ['models'], { cwd: cfg.workRoot, env: workerEnv({}), timeoutMs: 60_000 });
+	const options = parseAgyModels(r.stdout);
+	if (!options.length) throw new Error(`agy models 没有返回模型：${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+	fs.writeFileSync(geminiCacheFile(cfg), JSON.stringify({ options, updatedAt: new Date().toISOString() }, null, '\t'), 'utf8');
+	return geminiModels(cfg);
+}
+
 export function allModels(cfg: Config) {
-	return { dsh: dshModels(cfg), claude: claudeModels(), codex: codexModels() };
+	return { dsh: dshModels(cfg), claude: claudeModels(), codex: codexModels(), gemini: geminiModels(cfg), 'agy-claude': agyClaudeModels(cfg) };
 }

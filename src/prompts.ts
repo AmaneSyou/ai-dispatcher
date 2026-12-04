@@ -1,9 +1,20 @@
 import type { ProjectConfig } from './config.ts';
 import type { Task } from './db.ts';
 import { subagentLimit } from './db.ts';
+import { SENSITIVE_MARKERS } from './audit.ts';
 
 function list(items: string[], empty: string): string {
 	return items.length ? items.map((s) => `  - ${s}`).join('\n') : `  ${empty}`;
+}
+
+// “禁止修改”里凭据相关的几项不原样列给 worker：它会认真地拿这些名字去搜自己有没有碰到，
+// 审计看到命令里有这些字就终止它（11-30 #21、#22）。改到它们照样会被验收拦下，只是不再写出名字
+export function forbiddenList(task: Task, protectedGlobs: string[]): string {
+	const all = [...task.readonly, ...protectedGlobs];
+	const shown = all.filter((g) => !SENSITIVE_MARKERS.some((m) => g.toLowerCase().includes(m)));
+	if (shown.length === all.length) return list(all, '无');
+	return `${list(shown, '无')}
+  - 另外还有几个凭据相关的目录：调度器会自己检查，你不用去查；命令和报告里也不要写出它们的名字（写了会被终止）`;
 }
 
 // 任务允许了子代理才开放；三家派子代理的工具名不同
@@ -31,9 +42,18 @@ function subagentGuide(task: Task): string {
 - 子代理都完成后，由你统一检查和汇报。任务很小时不必派子代理（每个子代理都要额外花额度）。`;
 }
 
-function rules(task: Task): string {
+// 项目登记了只读目录时，读文件的范围放宽到这些目录；写入仍只限当前目录
+function readScope(project: ProjectConfig | null, verb: '读写' | '读取'): string {
+	const roots = project?.readRoots?.filter(Boolean) ?? [];
+	if (!roots.length) return `- 只在当前目录内${verb}文件，不要读取当前目录以外的任何文件。`;
+	return `- ${verb === '读写' ? '只在当前目录内写文件。' : ''}除当前目录外，只可以读取下面这些目录（只读：不能在里面新建、修改、删除文件；可以运行里面的程序、把输出重定向到当前目录，但同一句命令里不要既引用它们、又用 Set-Content、Out-File、Copy-Item、Move-Item、Remove-Item、New-Item 这类写文件的命令，要读就用读文件工具或只读命令）：
+${roots.map((r) => `    - ${r}`).join('\n')}
+  其他目录一律不要读。`;
+}
+
+function rules(task: Task, project: ProjectConfig): string {
 	return `规则（违反会被调度器立即终止）：
-- 只在当前目录内读写文件，不要读取当前目录以外的任何文件。
+${readScope(project, '读写')}
 - 不要执行 git commit / push / config 等命令，提交由调度器完成。
 - 不要申请提升权限。做不到就说明原因并停止。
 - ${usesSubagents(task) ? '不要联网。' : '不要使用子代理，不要联网。'}
@@ -53,14 +73,14 @@ ${task.spec}
 ${list(task.allow, '不限（受保护文件除外）')}
 
 ## 禁止修改
-${list([...task.readonly, ...protectedGlobs], '无')}
+${forbiddenList(task, protectedGlobs)}
 
 ## 验收
 完成后调度器会运行以下检查，全部通过才算完成：
 ${list(project.gates.map((g) => `${g.name}：${g.cmd}`), '仅检查改动范围')}
 ${project.selfCheck ? `\n如果上面的命令在你的环境里跑不通（沙盒可能禁止启动某些子进程），自查请用：${project.selfCheck}\n` : ''}
 
-${rules(task)}${subagentGuide(task)}
+${rules(task, project)}${subagentGuide(task)}
 
 ## 完成后的汇报格式
 1. 改了哪些文件，各做了什么
@@ -139,6 +159,9 @@ const AGENT_USE: Record<string, string> = {
 	dsh: 'dsh（便宜，适合简单、重复的活）',
 	claude: 'claude（复杂代码、调试）',
 	codex: 'codex（架构、疑难问题）',
+	gemini: 'gemini（架构、疑难问题，用 Antigravity 额度）',
+	'agy-claude': 'agy-claude（Claude 模型，经 Antigravity 运行、用它单独的免费额度，额度不多；复杂代码、调试）',
+	'claude-api': 'claude-api（Claude 按 API 计费，接手没做成的活）',
 };
 
 // 拆分任务：只读代码，给出小任务清单，由人批准后才会派发
@@ -164,7 +187,7 @@ ${task.spec}
 允许修改：
 ${list(task.allow, '不限（受保护文件除外）')}
 禁止修改：
-${list([...task.readonly, ...protectedGlobs], '无')}
+${forbiddenList(task, protectedGlobs)}
 
 ## 每个小任务完成后都要通过的检查
 ${list(project.gates.map((g) => `${g.name}：${g.cmd}`), '仅检查改动范围')}
@@ -180,7 +203,7 @@ ${list(project.gates.map((g) => `${g.name}：${g.cmd}`), '仅检查改动范围'
 - agent 可以写 ${agents}，不确定就写 null（用默认）。
 
 规则（违反会被调度器立即终止）：
-- 只在当前目录内读取文件，不要读取当前目录以外的任何文件。
+${readScope(project, '读取')}
 - 不要执行 git commit / push / config 等命令。
 - 不要申请提升权限，不要使用子代理，不要联网。
 
@@ -196,9 +219,9 @@ ${list(project.gates.map((g) => `${g.name}：${g.cmd}`), '仅检查改动范围'
 \`\`\`${extra}`;
 }
 
-const READ_ONLY_RULES = `规则（违反会被调度器立即终止）：
+const readOnlyRules = (project: ProjectConfig | null = null) => `规则（违反会被调度器立即终止）：
 - 不要修改任何文件。
-- 只在当前目录内读取文件，不要读取当前目录以外的任何文件。
+${readScope(project, '读取')}
 - 不要执行 git commit / push / config 等命令。
 - 不要申请提升权限，不要使用子代理，不要联网。`;
 
@@ -222,7 +245,7 @@ ${list(agents.map((a) => AGENT_USE[a] ?? a), '无')}
 快速看一下相关的代码，判断这个任务的难度，选一个最省钱、又能做好的 AI：能交给 dsh 的就交给 dsh。
 只需要大致判断，不要动手实现，不要运行测试，几分钟内给出结论。
 
-${READ_ONLY_RULES}
+${readOnlyRules()}
 
 ## 输出格式
 最后输出一个 json 代码块（整个回复里只能有这一个 json 代码块）：
@@ -246,7 +269,7 @@ ${task.spec}
 允许：
 ${list(task.allow, '不限（受保护文件除外）')}
 禁止：
-${list([...task.readonly, ...protectedGlobs], '无')}
+${forbiddenList(task, protectedGlobs)}
 
 ## 自动验收（已通过）
 ${o.gateReport ? clip(o.gateReport, 3000) : '（没有记录）'}
@@ -263,7 +286,7 @@ ${clip(o.diff, 30000)}
 - 可以运行上面的检查命令或只读的 git 命令（如 git diff、git log）来确认。
 - 只提会导致功能出错、漏掉需求或有安全问题的重要问题；代码风格之类的小问题不要提。
 
-${READ_ONLY_RULES}
+${readOnlyRules(project)}
 
 ## 输出格式
 最后输出一个 json 代码块（整个回复里只能有这一个 json 代码块）：

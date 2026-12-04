@@ -25,6 +25,21 @@
 			"maxAttempts": 1,
 			"timeoutMinutes": 40,
 			"quotaPauseMinutes": 30
+		},
+		"gemini": {
+			"enabled": false,
+			"concurrency": 1,
+			"maxAttempts": 1,
+			"timeoutMinutes": 40,
+			"quotaPauseMinutes": 30
+		},
+		"agy-claude": {
+			"enabled": false,
+			"concurrency": 1,
+			"maxAttempts": 1,
+			"timeoutMinutes": 40,
+			"quotaPauseMinutes": 30,
+			"model": "claude-opus-5-5-high"
 		}
 	},
 	"projects": {}

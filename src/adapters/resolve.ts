@@ -55,6 +55,19 @@ export function resolveClaude(configured?: string): string | null {
 	return hits[0]?.f ?? null;
 }
 
+// Antigravity 命令行（官方安装脚本装在 %LOCALAPPDATA%\agy\bin，会自己后台更新、路径不变）；不在就看 PATH
+export function resolveGemini(configured?: string): string | null {
+	if (configured) return expandEnv(configured);
+	const local = path.join(process.env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe');
+	if (fs.existsSync(local)) return local;
+	const key = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+	for (const dir of (process.env[key] ?? '').split(';').filter(Boolean)) {
+		const f = path.join(dir, 'agy.exe');
+		if (fs.existsSync(f)) return f;
+	}
+	return null;
+}
+
 export function resolveCodex(configured?: string): string | null {
 	if (configured) return expandEnv(configured);
 	return newestUnder(path.join(process.env.LOCALAPPDATA ?? '', 'OpenAI', 'Codex', 'bin'), 'codex.exe');

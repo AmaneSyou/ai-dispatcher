@@ -67,7 +67,7 @@ export function normalizePlan(raw: unknown, agents: string[]): Plan {
 }
 
 export function enabledAgents(cfg: Config): string[] {
-	return ['dsh', 'claude', 'codex'].filter((a) => agentEnabled(cfg, a));
+	return ['dsh', 'claude', 'codex', 'gemini', 'agy-claude'].filter((a) => agentEnabled(cfg, a));
 }
 
 export function readPlan(t: Task): Plan | null {
@@ -95,6 +95,8 @@ export function approvePlan(cfg: Config, store: Store, id: number, edited?: unkn
 				readonly: t.readonly,
 				agent: item.agent ?? t.child_agent ?? 'dsh',
 				subagentLimits: t.child_subagent_limits,
+				noReview: Boolean(t.no_review),
+				escalate: t.escalate,
 			});
 			store.updateTask(cid, { parent_id: t.id, depends_on: item.depends_on.map((d) => ids[d - 1]), auto_merge: t.auto_merge });
 			ids.push(cid);

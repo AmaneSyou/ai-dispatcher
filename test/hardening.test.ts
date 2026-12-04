@@ -64,3 +64,19 @@ test('可疑改动扫描：引用凭据判失败，钻空子写法只提醒', ()
 	);
 	assert.equal(scanAddedLines(diff('src/a.js', 'export const add = (a, b) => a + b;')).warn.length, 0);
 });
+
+// 11-30 #21、#22：凭据目录名不再原样列给 worker（它会拿去搜，被审计终止），但验收照样拦
+test('禁止修改清单不写出凭据目录名', async () => {
+	const { forbiddenList } = await import('../src/prompts.ts');
+	const { DEFAULT_PROTECTED } = await import('../src/config.ts');
+	const { SENSITIVE_MARKERS } = await import('../src/audit.ts');
+	const task = { readonly: ['docs/x.md', 'secret/.ssh/**'] } as unknown as import('../src/db.ts').Task;
+	const text = forbiddenList(task, DEFAULT_PROTECTED);
+	for (const m of SENSITIVE_MARKERS) assert.ok(!text.toLowerCase().includes(m), `${m} 不应出现`);
+	assert.match(text, /docs\/x\.md/);
+	assert.match(text, /\*\*\/\.env/);
+	assert.match(text, /凭据相关的目录/);
+	// 没有凭据项时照原样列，不加多余的话
+	const plain = forbiddenList({ readonly: ['a.txt'] } as unknown as import('../src/db.ts').Task, []);
+	assert.equal(plain, '  - a.txt');
+});

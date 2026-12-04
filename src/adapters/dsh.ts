@@ -7,8 +7,8 @@ import { withTools } from '../tools.ts';
 import type { JsonlRunOutput } from './jsonl.ts';
 import { classifyErrorText, runJsonl } from './jsonl.ts';
 import { SubagentWatcher, zstdAvailable } from './subagents.ts';
-import type { Adapter, AgentRunInput, AgentRunResult } from './types.ts';
-import { emptyResult } from './types.ts';
+import type { Adapter, AgentRunInput, AgentRunResult, Usage } from './types.ts';
+import { addUsage, emptyResult } from './types.ts';
 
 // 关掉内置子代理（并发统一由调度器控制）和网页工具（减少提示注入入口、省钱）。
 // 换模型时要连 provider 一起写：补丁会整段替换原配置（实测），只写 model 会把 provider 丢掉
@@ -110,7 +110,12 @@ export function launchArgs(install: string, patchFile: string, sessionId: string
 }
 
 // 事件解析与进程管理分开，便于用真实日志做测试
-export function createDshParser(sessionId: string | null, audit: AuditContext, onAudit?: (v: AuditVerdict, tool: string) => void) {
+export function createDshParser(
+	sessionId: string | null,
+	audit: AuditContext,
+	onAudit?: (v: AuditVerdict, tool: string) => void,
+	onUsage?: (u: Usage) => void,
+) {
 	const result = emptyResult(sessionId);
 	let sawFinal = false;
 	return {
@@ -134,6 +139,7 @@ export function createDshParser(sessionId: string | null, audit: AuditContext, o
 						result.usage.tokensOut += Number(ev.usage.outputTokens) || 0;
 						result.usage.tokensCacheRead += Number(ev.usage.cacheReadTokens) || 0;
 						result.usage.tokensCacheWrite += Number(ev.usage.cacheWriteTokens) || 0;
+						onUsage?.({ ...result.usage });
 					}
 					// 失败原因在 turn_end.reason 里，不一定有单独的 error 事件
 					if (ev.phase === 'turn_end' && ev.reason?.kind && ev.reason.kind !== 'completed') {
@@ -186,7 +192,14 @@ export function createDshAdapter(cfg: DshConfig, opts: { keyFile: string; patchF
 			fs.mkdirSync(input.home, { recursive: true });
 			const tmp = path.join(input.home, 'tmp');
 			fs.mkdirSync(tmp, { recursive: true });
-			const parser = createDshParser(input.sessionId, input.audit, input.onAudit);
+			// 实时用量 = 主代理到目前的累计 + 子代理监视器已读到的（watcher 在下面才建，回调里再取）
+			let watcherRef: SubagentWatcher | null = null;
+			const parser = createDshParser(
+				input.sessionId,
+				input.audit,
+				input.onAudit,
+				input.onUsage ? (u) => input.onUsage?.(watcherRef ? addUsage(u, watcherRef.summary().usage) : u) : undefined,
+			);
 
 			// 允许子代理时：本任务单独生成补丁打开子代理工具，并启动会话文件监视。
 			// 读不了 zstd（Node 太旧）就看不到子代理在做什么，宁可不开
@@ -212,6 +225,7 @@ export function createDshAdapter(cfg: DshConfig, opts: { keyFile: string; patchF
 							},
 						})
 					: null;
+			watcherRef = watcher;
 			let poll: NodeJS.Timeout | null = null;
 
 			const { exe, args } = launchArgs(cfg.install, patchFile, input.sessionId);

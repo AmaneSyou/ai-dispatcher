@@ -9,17 +9,21 @@ import {
 	archiveTasks,
 	cancelTask,
 	createDemo,
+	parseEscalate,
 	rejectTask,
 	retryTask,
 	runChecks,
 	STATUS_LABEL,
 } from './actions.ts';
-import { buildAdapters, ensureGitOnPath, writePatch } from './agents.ts';
+import { buildAdapters, ensureGitOnPath, makeAgentReloader, writePatch } from './agents.ts';
 import type { Config } from './config.ts';
 import { assertWorkRootSafe, CODE_ROOT, configPath, loadConfig, workPaths } from './config.ts';
 import { Store } from './db.ts';
-import { resolveClaude } from './adapters/resolve.ts';
-import { dispatchState, refreshClaudeQuota } from './quota.ts';
+import type { LockResult } from './lock.ts';
+import { describeHolder, tryLock } from './lock.ts';
+import { resolveClaude, resolveGemini } from './adapters/resolve.ts';
+import { dispatchState, refreshAgyQuota, refreshClaudeQuota } from './quota.ts';
+import { AGY_CLAUDE_DEFAULT_MODEL } from './adapters/gemini.ts';
 import { tidyEnded } from './cleanup.ts';
 import { mergeTask, undoMerge } from './merge.ts';
 import { Runner } from './runner.ts';
@@ -106,12 +110,14 @@ function cmdAdd(a: Args): void {
 		readonly: many(a, 'readonly'),
 		agent: one(a, 'agent'),
 		maxAttempts: one(a, 'max-attempts') ? Number(one(a, 'max-attempts')) : undefined,
-		// --subagents N 是 DSH 的简写；Claude / Codex 要单独写 --subagents-claude / --subagents-codex
+		// --subagents N 是 DSH 的简写；Claude / Codex 要单独写 --subagents-claude / --subagents-codex（Gemini 不支持子代理）
 		subagentLimits: {
 			dsh: Number(one(a, 'subagents-dsh') ?? one(a, 'subagents') ?? 0),
 			claude: Number(one(a, 'subagents-claude') ?? 0),
 			codex: Number(one(a, 'subagents-codex') ?? 0),
 		},
+		noReview: one(a, 'no-review') === 'true',
+		escalate: parseEscalate(one(a, 'escalate')),
 	});
 	console.log(`已加入队列：#${id}`);
 }
@@ -130,7 +136,7 @@ function cmdShow(a: Args): void {
 	const store = openStore(loadConfig());
 	const t = store.getTask(idArg(a));
 	if (!t) throw new Error('请给出有效的任务编号');
-	console.log(`#${t.id} ${t.title}\n状态：${STATUS_LABEL[t.status]}${t.reason ? `（${t.reason}）` : ''}\n项目：${t.project}  分支：${t.branch ?? '-'}\n工作区：${t.worktree ?? '-'}\n`);
+	console.log(`#${t.id} ${t.title}\n状态：${STATUS_LABEL[t.status]}${t.reason ? `（${t.reason}）` : ''}\n项目：${t.project}  分支：${t.branch ?? '-'}\n工作区：${t.worktree ?? '-'}${t.no_review ? '\n复核：这个任务不要 AI 复核' : ''}${t.escalate ? `\n没过时：${t.escalate.length ? `依次交给 ${t.escalate.join(' → ')}` : '不交给别家，停下交给你'}` : ''}\n`);
 	for (const at of store.attemptsFor(t.id)) {
 		console.log(`— 第 ${at.n} 轮 ${at.agent} ${at.outcome ?? '进行中'}${at.error_code ? ` (${at.error_code})` : ''}  输入 ${at.tokens_in} / 输出 ${at.tokens_out} / 缓存 ${at.tokens_cache_read}`);
 		console.log(`  日志：${at.log_path}`);
@@ -180,7 +186,8 @@ function startTray(cfg: Config, token: string, log: (msg: string) => void): Chil
 function makeQuotaRefresher(cfg: Config, store: Store, log: (msg: string) => void): () => Promise<string> {
 	let running: Promise<string> | null = null;
 	return () => {
-		running ??= (async () => {
+		// Claude 走 /usage、Gemini 走 agy usage，都不调用模型、不花额度；两家互不影响
+		const claude = async () => {
 			try {
 				if (!cfg.agents.claude?.enabled) return 'Claude 未启用，跳过';
 				const exe = resolveClaude(cfg.agents.claude.command);
@@ -191,10 +198,34 @@ function makeQuotaRefresher(cfg: Config, store: Store, log: (msg: string) => voi
 				const msg = `Claude 额度刷新失败：${e instanceof Error ? e.message : String(e)}`;
 				log(`[${new Date().toLocaleTimeString()}] ${msg}`);
 				return msg;
-			} finally {
-				running = null;
 			}
-		})();
+		};
+		// Antigravity 的两家（Gemini 组、Claude 组）一次 agy usage 一起刷新
+		const gemini = async () => {
+			try {
+				const g = cfg.agents.gemini;
+				const ac = cfg.agents['agy-claude'];
+				const targets = [
+					...(g?.enabled ? [{ agent: 'gemini', model: g.model }] : []),
+					...(ac?.enabled ? [{ agent: 'agy-claude', model: ac.model || AGY_CLAUDE_DEFAULT_MODEL }] : []),
+				];
+				if (!targets.length) return '';
+				const exe = resolveGemini((g?.enabled ? g : ac)?.command);
+				if (!exe || !fs.existsSync(exe)) return '找不到 agy 程序（Antigravity）';
+				const missing = await refreshAgyQuota(exe, store, workPaths(cfg).root, targets);
+				const name = (a: string) => (a === 'gemini' ? 'Gemini' : 'Claude（Antigravity）');
+				return `${targets.filter((t) => !missing.includes(t.agent)).map((t) => name(t.agent)).join('、') || 'Antigravity'} 额度已刷新${missing.length ? `（${missing.map(name).join('、')} 还没用过，暂无额度数据）` : ''}`;
+			} catch (e) {
+				const msg = `Antigravity 额度刷新失败：${e instanceof Error ? e.message : String(e)}`;
+				log(`[${new Date().toLocaleTimeString()}] ${msg}`);
+				return msg;
+			}
+		};
+		running ??= Promise.all([claude(), gemini()])
+			.then((msgs) => msgs.filter(Boolean).join('；'))
+			.finally(() => {
+				running = null;
+			});
 		return running;
 	};
 }
@@ -202,9 +233,13 @@ function makeQuotaRefresher(cfg: Config, store: Store, log: (msg: string) => voi
 // run 和 app 共用：启动调度循环和本机面板服务
 async function startDispatcher(cfg: Config, log: (msg: string) => void, opts: { tray: boolean }) {
 	assertWorkRootSafe(cfg);
+	// 运行锁：已有面板版在跑就不再开第二个；run --once 在跑就先打开面板，等它结束再开始派发
+	const first = tryLock(cfg.workRoot, 'app');
+	if (!first.ok && first.holder.mode === 'app') throw new Error(`已有${describeHolder(first.holder)}在运行，不再启动第二个`);
+	let release: (() => void) | null = first.ok ? first.release : null;
+	process.on('exit', () => release?.());
 	const store = openStore(cfg);
 	ensureGitOnPath(cfg);
-	let status = { available: [] as string[], skipped: [] as string[] };
 	const runner = new Runner({
 		cfg,
 		store,
@@ -213,14 +248,9 @@ async function startDispatcher(cfg: Config, log: (msg: string) => void, opts: { 
 		quotaBlock: (agent) => dispatchState(cfg, store, agent).block,
 		paidMode: (agent) => dispatchState(cfg, store, agent).paidMode,
 	});
-	const reloadAgents = () => {
-		const built = buildAdapters(cfg);
-		runner.opts.adapters = built.adapters;
-		runner.opts.allowedRead = built.allowedRead;
-		status = { available: Object.keys(built.adapters), skipped: built.skipped };
-		log(`[${new Date().toLocaleTimeString()}] 可用代理：${status.available.join(' → ')}${status.skipped.length ? `；未启用：${status.skipped.join('，')}` : ''}`);
-		return status;
-	};
+	runner.hold = !release;
+	const agents = makeAgentReloader(cfg, runner, log);
+	const reloadAgents = () => agents.reload();
 	reloadAgents();
 	let server: Awaited<ReturnType<typeof startServer>> | null = null;
 	let stopping = false;
@@ -235,7 +265,16 @@ async function startDispatcher(cfg: Config, log: (msg: string) => void, opts: { 
 		process.exit(0);
 	};
 	const token = randomBytes(24).toString('hex');
-	const refreshQuota = makeQuotaRefresher(cfg, store, log);
+	const quotaOnly = makeQuotaRefresher(cfg, store, log);
+	// 每次刷新额度（定时 5 分钟、面板按钮）先重查一次登录等状态：有变化才换代理、写日志
+	const refreshQuota = () => {
+		try {
+			agents.reload(true);
+		} catch (e) {
+			log(`[${new Date().toLocaleTimeString()}] 重新检查代理状态失败：${e instanceof Error ? e.message : String(e)}`);
+		}
+		return quotaOnly();
+	};
 	const ctx = {
 		cfg,
 		store,
@@ -243,7 +282,7 @@ async function startDispatcher(cfg: Config, log: (msg: string) => void, opts: { 
 		token,
 		refreshQuota,
 		reloadAgents,
-		agentStatus: () => status,
+		agentStatus: () => agents.status(),
 		shutdown,
 		startedAt: new Date().toISOString(),
 	};
@@ -253,9 +292,24 @@ async function startDispatcher(cfg: Config, log: (msg: string) => void, opts: { 
 		store.close();
 		throw new Error(`端口 ${cfg.dashboard.port} 被占用或无法监听：${e instanceof Error ? e.message : e}`);
 	}
+	// 没拿到运行锁（run --once 在跑）：每 5 秒试一次，拿到才开始派发。
+	// 必须等：runner.start() 会把“运行中”的任务标成被中断，抢先开始会搞乱那边正在跑的任务
+	const lockReady = new Promise<void>((resolve) => {
+		if (release) return resolve();
+		if (!first.ok) log(`[${new Date().toLocaleTimeString()}] ${describeHolder(first.holder)} 正在处理队列：面板先打开，等它结束后再开始派发`);
+		const timer = setInterval(() => {
+			const r: LockResult = tryLock(cfg.workRoot, 'app');
+			if (!r.ok) return;
+			clearInterval(timer);
+			release = r.release;
+			runner.hold = false;
+			log(`[${new Date().toLocaleTimeString()}] 另一个调度器已结束，开始派发`);
+			resolve();
+		}, 5000);
+	});
 	// 先刷新一次额度再开始派发，避免拿着过期的数字派活；之后每 5 分钟刷新。
 	// 不等它完成就返回，面板窗口不必多等几秒
-	void refreshQuota().finally(() => runner.start());
+	void Promise.all([refreshQuota(), lockReady]).then(() => runner.start());
 	setInterval(refreshQuota, 5 * 60_000);
 	// 已结束的任务每 10 分钟整理一次（日志压缩、删 DSH 会话目录），省磁盘
 	const tidy = () =>
@@ -269,10 +323,50 @@ async function startDispatcher(cfg: Config, log: (msg: string) => void, opts: { 
 	return { url: `http://${cfg.dashboard.host}:${cfg.dashboard.port}/`, store, runner };
 }
 
+// run --once 拿运行锁。退出码：0 = 已由面板版接手（任务会被处理）；2 = 另一个 run --once 在跑、这次没处理
+async function lockForOnce(cfg: Config, wait: boolean): Promise<{ release: () => void } | null> {
+	let announced = false;
+	for (;;) {
+		const r = tryLock(cfg.workRoot, 'once');
+		if (r.ok) return r;
+		const who = describeHolder(r.holder);
+		if (r.holder.mode === 'app') {
+			console.log(`已有${who}在运行，队列由它处理，本次不处理`);
+			return null;
+		}
+		if (!wait) {
+			console.log(`已有${who}在处理队列，本次不处理。它跑完就会退出：之后任务若还在排队，再运行一次 run --once（加 --wait 会排在它后面、等它结束自动接着跑）`);
+			process.exitCode = 2;
+			return null;
+		}
+		if (!announced) console.log(`已有${who}在处理队列，等它结束后接着跑…`);
+		announced = true;
+		await new Promise((res) => setTimeout(res, 5000));
+	}
+}
+
+// 只重跑验收（守卫要求人工检查、你确认没问题之后）
+async function cmdRegate(a: Args): Promise<void> {
+	const cfg = loadConfig();
+	const store = openStore(cfg);
+	ensureGitOnPath(cfg);
+	// 复核要知道哪些 AI 可用；这里只用来判断，不会启动它们（复核由正在运行的调度器或下一次 run 来做）
+	const { adapters, allowedRead } = buildAdapters(cfg);
+	const runner = new Runner({ cfg, store, adapters, allowedRead, log: () => {} });
+	try {
+		console.log(await runner.regate(idArg(a)));
+	} finally {
+		store.close();
+	}
+}
+
 async function cmdRun(a: Args): Promise<void> {
 	const cfg = loadConfig();
 	// --once：把当前队列（含自动重试）跑完就退出，不开面板，适合测试和脚本
 	if (one(a, 'once') === 'true') {
+		const lock = await lockForOnce(cfg, one(a, 'wait') === 'true');
+		if (!lock) return;
+		process.on('exit', lock.release);
 		const store = openStore(cfg);
 		ensureGitOnPath(cfg);
 		const { adapters, allowedRead, skipped } = buildAdapters(cfg);
@@ -291,6 +385,7 @@ async function cmdRun(a: Args): Promise<void> {
 		console.log(await makeQuotaRefresher(cfg, store, console.log)());
 		await runner.drain();
 		store.close();
+		lock.release();
 		return;
 	}
 	const { url } = await startDispatcher(cfg, fileLogger(cfg, true), { tray: one(a, 'no-tray') !== 'true' });
@@ -306,6 +401,44 @@ async function alreadyRunning(cfg: Config): Promise<boolean> {
 	}
 }
 
+// 找用面板专用配置文件夹开着的 Edge 主进程（命令行带 --app=、不带 --type=），有可见窗口就还原并放到最前。
+// 找到并处理了返回 true；没有、或出任何错都返回 false（照旧新开窗口）。
+const FOCUS_PS = `
+$p = $env:DISPATCHER_UI_PROFILE.TrimEnd('\\')
+$procs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
+  $c = $_.CommandLine
+  $c -and $c.Contains('--app=') -and -not $c.Contains('--type=') -and
+  ($c.Contains('--user-data-dir=' + $p) -or $c.Contains('--user-data-dir="' + $p))
+}
+foreach ($x in $procs) {
+  $gp = Get-Process -Id $x.ProcessId -ErrorAction SilentlyContinue
+  if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) {
+    Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr h, int n); [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);'
+    $h = $gp.MainWindowHandle
+    if ([W.U]::IsIconic($h)) { [void][W.U]::ShowWindowAsync($h, 9) }
+    [void][W.U]::SetForegroundWindow($h)
+    [void](New-Object -ComObject WScript.Shell).AppActivate($x.ProcessId)
+    'focused'
+    exit 0
+  }
+}
+'none'
+`;
+
+function focusExistingWindow(profile: string): boolean {
+	try {
+		const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', FOCUS_PS], {
+			encoding: 'utf8',
+			windowsHide: true,
+			timeout: 15000,
+			env: { ...process.env, DISPATCHER_UI_PROFILE: profile },
+		});
+		return r.status === 0 && (r.stdout ?? '').trim().endsWith('focused');
+	} catch {
+		return false;
+	}
+}
+
 // 用 Edge 的应用模式打开：独立窗口、没有地址栏，看起来像普通软件；找不到 Edge 就用默认浏览器
 function openWindow(cfg: Config, url: string): void {
 	const candidates = [
@@ -315,6 +448,8 @@ function openWindow(cfg: Config, url: string): void {
 	const edge = candidates.find((p) => fs.existsSync(p));
 	if (edge) {
 		const profile = path.join(workPaths(cfg).root, 'ui-profile');
+		// 面板窗口已经开着：把它还原并放到最前，不再开第二个（以前每次派单 / 托盘“打开面板”都会多一个窗口）
+		if (focusExistingWindow(profile)) return;
 		// 面板页面里有操作口令：不加载任何扩展、不同步账号（实测 Edge 会把你平时的扩展同步进来），缓存限 50MB
 		spawn(edge, [`--app=${url}`, `--user-data-dir=${profile}`, '--window-size=1360,900', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync', '--disk-cache-size=52428800'], {
 			detached: true,
@@ -380,12 +515,18 @@ const HELP = `用法：dispatch <命令>
   notify-off / notify-on            撤销 / 恢复托盘新式通知的登记
   check                检查环境（不调用模型）
   demo                 创建并登记演示项目
-  add --project P --title T (--spec S | --spec-file F) [--allow G]... [--readonly G]... [--agent dsh|claude|codex] [--max-attempts N] [--subagents N(DSH)] [--subagents-claude N] [--subagents-codex N]
+  add --project P --title T (--spec S | --spec-file F) [--allow G]... [--readonly G]... [--agent dsh|claude|codex|gemini|agy-claude] [--max-attempts N] [--subagents N(DSH)] [--subagents-claude N] [--subagents-codex N] [--no-review]
+                       --no-review：这个任务不要 AI 复核（你自己复查）
+                       --escalate none|claude-api|agy-claude|codex|gemini|claude|default：没过时依次交给谁（可逗号连写，例如 claude-api,codex）；
+                         none = 停下交给你；default（或不写）= 按设置里的升级顺序；claude-api = Claude 经 Agent SDK 按 API 计费；agy-claude = Antigravity 里的 Claude（用它单独的免费额度）
   list                 查看队列
   show <id>            查看任务详情、每轮结果和验收报告
-  run [--once] [--no-tray]  在当前窗口启动调度器和面板；--once 表示跑完当前队列就退出
+  run [--once [--wait]] [--no-tray]  在当前窗口启动调度器和面板；--once 表示跑完当前队列就退出
+                       同一时间只有一个调度器处理队列（工作目录里的 runner.lock）：已有 --once 在跑时，
+                       --once 直接退出（退出码 2），加 --wait 则等它结束后接着跑；面板版在跑时 --once 交给它处理
+  regate <id>          验收守卫要求人工检查（退出码 75）、你确认没问题后：只重跑验收，不交给 AI
   accept <id>          接受“待验收”的任务（保留分支，由你合并）
-  reject <id> [--reason R]
+  reject <id> [--reason R | --reason-file F]  驳回；意见有多行时一定用 --reason-file（经 dispatch.cmd 传参，换行后的内容会丢）
   retry <id> [--fresh] [--agent A]  重新排队；--fresh 丢弃原工作区从基线重来，--agent 换一个代理接手
   cancel <id>
   merge <id>           把“待验收 / 已接受”的任务合并进项目（先在临时副本里合并并复检）
@@ -413,12 +554,19 @@ async function main(): Promise<void> {
 			return cmdShow(a);
 		case 'accept':
 			return cmdAction(a, acceptTask);
-		case 'reject':
-			return cmdAction(a, (cfg, store, id) => rejectTask(cfg, store, id, one(a, 'reason')));
+		case 'reject': {
+			// 多行意见要用 --reason-file：经 bin\dispatch.cmd（批处理）传参时，参数里第一个换行之后的内容会被丢掉
+			// （11-30 #18 三次驳回都只剩第一句，DeepSeek 只按第一句改）
+			const reasonFile = one(a, 'reason-file');
+			const reason = reasonFile ? fs.readFileSync(reasonFile, 'utf8').replace(/^﻿/, '').trim() : one(a, 'reason');
+			return cmdAction(a, (cfg, store, id) => rejectTask(cfg, store, id, reason));
+		}
 		case 'retry':
 			return cmdAction(a, (cfg, store, id) => retryTask(cfg, store, id, { fresh: one(a, 'fresh') === 'true', agent: one(a, 'agent') }));
 		case 'cancel':
 			return cmdAction(a, cancelTask);
+		case 'regate':
+			return cmdRegate(a);
 		case 'merge':
 			return cmdAction(a, async (cfg, store, id) => (await mergeTask(cfg, store, id)).message);
 		case 'unmerge':

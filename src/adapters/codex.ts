@@ -6,7 +6,7 @@ import { workerEnv } from './dsh.ts';
 import type { JsonlRunOutput } from './jsonl.ts';
 import { classifyErrorText, parseResetAt, runJsonl } from './jsonl.ts';
 import { CodexSubagentWatcher } from './subagents.ts';
-import type { Adapter, AgentRunInput, AgentRunResult } from './types.ts';
+import type { Adapter, AgentRunInput, AgentRunResult, Usage } from './types.ts';
 import { emptyResult } from './types.ts';
 
 // 忽略用户配置是为了不加载用户的插件、MCP 服务和记忆功能；
@@ -36,7 +36,12 @@ export function codexArgs(cfg: CliAgentConfig, worktree: string, sessionId: stri
 	return ['exec', '--json', '--ignore-user-config', ...overrides, ...model, ...effort, '-C', worktree, '-'];
 }
 
-export function createCodexParser(sessionId: string | null, audit: AuditContext, onAudit?: (v: AuditVerdict, tool: string) => void) {
+export function createCodexParser(
+	sessionId: string | null,
+	audit: AuditContext,
+	onAudit?: (v: AuditVerdict, tool: string) => void,
+	onUsage?: (u: Usage) => void,
+) {
 	const result = emptyResult(sessionId);
 	const audited = new Set<string>();
 	let completed = false;
@@ -93,6 +98,7 @@ export function createCodexParser(sessionId: string | null, audit: AuditContext,
 					result.usage.tokensCacheRead += cached;
 					result.usage.tokensCacheWrite += Number(u.cache_write_input_tokens) || 0;
 					result.usage.tokensOut += (Number(u.output_tokens) || 0) + (Number(u.reasoning_output_tokens) || 0);
+					onUsage?.({ ...result.usage });
 					return;
 				}
 				case 'turn.failed': {
@@ -139,7 +145,7 @@ export function createCodexAdapter(cfg: CliAgentConfig, exe: string): Adapter {
 	return {
 		name: 'codex',
 		async run(input: AgentRunInput): Promise<AgentRunResult> {
-			const parser = createCodexParser(input.sessionId, input.audit, input.onAudit);
+			const parser = createCodexParser(input.sessionId, input.audit, input.onAudit, input.onUsage);
 			const subN = Math.max(0, Math.floor(input.subagents ?? 0));
 			const watcher =
 				subN > 0

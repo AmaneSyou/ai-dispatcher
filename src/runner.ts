@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Adapter, AgentRunResult } from './adapters/types.ts';
+import type { Adapter, AgentRunResult, Usage } from './adapters/types.ts';
 import { ENV_ERROR_CODES } from './adapters/types.ts';
 import type { Config, ProjectConfig } from './config.ts';
-import { agentLimits, DEFAULT_ESCALATION, DEFAULT_PROTECTED, reviewOf, sensitiveDirs, triageOf, workPaths } from './config.ts';
+import { agentLimits, DEFAULT_ESCALATION, DEFAULT_PROTECTED, JUDGE_AGENTS, REVIEW_ORDER, reviewOf, sensitiveDirs, triageOf, workPaths } from './config.ts';
 import type { Store, Task } from './db.ts';
 import { subagentLimit } from './db.ts';
-import { formatReport, runCommands, runGates } from './gates.ts';
+import type { GateReport } from './gates.ts';
+import { formatReport, HUMAN_GATE_EXIT, runCommands, runGates } from './gates.ts';
 import { attachWorktree, branchExists, changedSince, commitAll, createWorktree, git, headSha, removeWorktree } from './git.ts';
 import { mergeTask } from './merge.ts';
 import { enabledAgents, extractJson, extractPlan, normalizePlan } from './plan.ts';
@@ -40,10 +41,39 @@ function lastReport(store: Store, taskId: number, agent?: string): string | null
 	return a?.final_text ?? null;
 }
 
-// 互相接管的方向：订阅制的两家可以替代彼此；DSH 只受自己的 token 预算限制，不参与
+// 跑的过程中把累计用量写进这一轮的记录（面板实时显示、DSH 每日预算也能算上正在跑的）。
+// 最多每 2 秒写一次；写失败（例如数据库正忙）只跳过这一次，不影响任务本身
+export const USAGE_WRITE_INTERVAL_MS = 2000;
+export function liveUsageWriter(store: Store, attemptId: number, intervalMs = USAGE_WRITE_INTERVAL_MS, now: () => number = Date.now): (u: Usage) => void {
+	let last = -Infinity;
+	return (u) => {
+		const t = now();
+		if (t - last < intervalMs) return;
+		last = t;
+		try {
+			store.updateAttemptUsage(attemptId, u);
+		} catch {
+			// 下一次再写
+		}
+	};
+}
+
+// 订阅制的几家可以替代彼此；DSH 只受自己的 token 预算限制，不参与。
+// 同一家排在前面的优先。Claude 订阅接不了时先交给 Antigravity 里的 Claude（同是 Claude 模型、用免费额度），
+// 再到 Codex、Gemini；Codex 接不了时仍先交给 Claude。没启用的代理会被跳过，所以都没启用时和以前完全一样
 const TAKEOVER: [string, string][] = [
+	['claude', 'agy-claude'],
 	['claude', 'codex'],
+	['claude', 'gemini'],
 	['codex', 'claude'],
+	['codex', 'agy-claude'],
+	['codex', 'gemini'],
+	['agy-claude', 'claude'],
+	['agy-claude', 'codex'],
+	['agy-claude', 'gemini'],
+	['gemini', 'codex'],
+	['gemini', 'claude'],
+	['gemini', 'agy-claude'],
 ];
 
 export class Runner {
@@ -52,6 +82,8 @@ export class Runner {
 	timer: NodeJS.Timeout | null = null;
 	budgetWarned = new Set<string>();
 	quotaWarned = new Map<string, string>();
+	// true = 先不派发（面板已打开，但另一个调度器还拿着运行锁）；面板里加任务时的 tick 也不会派
+	hold = false;
 
 	constructor(opts: RunnerOptions) {
 		this.opts = opts;
@@ -98,7 +130,14 @@ export class Runner {
 		return true;
 	}
 
-	nextAgent(current: string): string | null {
+	// 没过时交给谁。任务自己指定了（escalate）就按任务的：列表是“起始代理之后依次交给谁”；
+	// 没指定就按设置里的升级顺序。不可用（没启用、没登录、找不到程序）的跳过
+	nextAgent(current: string, t?: Pick<Task, 'escalate'>): string | null {
+		if (t?.escalate) {
+			const list = t.escalate.filter((a) => this.opts.adapters[a]);
+			const i = list.indexOf(current);
+			return i >= 0 ? (list[i + 1] ?? null) : (list[0] ?? null);
+		}
 		const chain = (this.opts.cfg.escalation ?? DEFAULT_ESCALATION).filter((a) => this.opts.adapters[a]);
 		const i = chain.indexOf(current as (typeof chain)[number]);
 		return i >= 0 && i + 1 < chain.length ? chain[i + 1] : null;
@@ -136,6 +175,7 @@ export class Runner {
 	}
 
 	tick(): void {
+		if (this.hold) return;
 		const { store } = this.opts;
 		// CLI 在另一个进程里取消任务时，只改了数据库，这里负责真正停掉
 		for (const [id, a] of this.active) {
@@ -274,12 +314,14 @@ export class Runner {
 					worktree: t.worktree!,
 					sensitive: sensitiveDirs(cfg),
 					allowedRead: [t.dsh_home ?? '', ...(this.opts.allowedRead ?? [])].filter(Boolean),
+					readOnly: project.readRoots ?? [],
 				},
 				allowCommands: [...project.gates.map((g) => g.cmd), project.selfCheck ?? ''].filter(Boolean),
 				paid,
 				subagents: subagentLimit(t, adapter.name),
 				signal,
 				onAudit: (v, tool) => store.addEvent(t.id, attemptId, v.level === 'warn' ? 'warn' : 'error', `audit:${v.level}`, `${tool}：${v.reason}`),
+				onUsage: liveUsageWriter(store, attemptId),
 			});
 			store.finishAttempt(attemptId, {
 				outcome: r.outcome,
@@ -329,7 +371,7 @@ export class Runner {
 				}
 				// 保留失败现场：接手的代理或人可以在此基础上继续
 				await commitAll(cfg.git, t.worktree!, `[${adapter.name}][未通过] #${t.id} ${t.title}`, `${adapter.name} worker`);
-				const next = this.nextAgent(adapter.name);
+				const next = this.nextAgent(adapter.name, t);
 				if (next) {
 					store.updateTask(t.id, {
 						agent: next,
@@ -346,6 +388,13 @@ export class Runner {
 					return;
 				}
 				store.updateTask(t.id, { last_report: text });
+				if (t.escalate) {
+					const after = t.escalate.slice(t.escalate.indexOf(adapter.name) + 1);
+					const missing = after.filter((a) => !this.opts.adapters[a]);
+					if (!t.escalate.length) return fail(`${adapter.name} ${stage} 轮未通过验收；这个任务设了“没过时不交给别家”，需要你处理`);
+					if (missing.length) return fail(`${adapter.name} ${stage} 轮未通过验收；你选的接手方 ${missing.join('、')} 现在不可用（没启用或找不到程序），需要你处理`);
+					return fail(`${adapter.name} ${stage} 轮未通过验收，你选的接手顺序已走完，需要你处理`);
+				}
 				return fail(`${adapter.name} ${stage} 轮未通过验收，升级链已走完，需要你处理`);
 			};
 
@@ -386,19 +435,13 @@ export class Runner {
 			const text = formatReport(report);
 
 			if (store.getTask(t.id)?.status === 'cancelled') return;
-			if (report.ok) {
-				const sha = await commitAll(cfg.git, t.worktree!, `[${adapter.name}] #${t.id} ${t.title}`, `${adapter.name} worker`);
-				const warn = report.warnings.length ? `通过，但有 ${report.warnings.length} 处可疑改动需要你重点看` : null;
-				store.updateTask(t.id, { last_report: text, reason: warn });
-				store.addEvent(t.id, attemptId, 'info', 'gates-ok', `${adapter.name} 验收通过，已提交 ${sha?.slice(0, 8) ?? '（无改动）'}`);
-				if (warn) store.addEvent(t.id, attemptId, 'warn', 'suspicious', report.warnings.join('\n'));
-				if (this.wantsReview(t, adapter.name)) {
-					store.updateTask(t.id, { status: 'reviewing' });
-					store.addEvent(t.id, attemptId, 'info', 'review', '等待另一个 AI 复核');
-					this.log(`#${t.id} 验收通过（${adapter.name}），等待复核`);
-					return;
-				}
-				return this.finishPassed(store.getTask(t.id)!, warn);
+			if (report.ok) return this.gatesPassed(t, adapter.name, attemptId, report, text);
+			if (report.needsHuman) {
+				// 守卫说要人看（例如真实数据目录被改了）：不交回 AI——它会乱认错、乱改，也不算它的轮次用完。
+				// 改动留在工作区（没提交），确认后用 regate 只重跑验收
+				store.updateTask(t.id, { last_report: text });
+				store.addEvent(t.id, attemptId, 'warn', 'gates', tail(text, 3000));
+				return fail(`验收守卫要求人工检查（退出码 ${HUMAN_GATE_EXIT}），没有交回 ${adapter.name}。看过验收报告、确认没问题后运行 regate ${t.id} 只重跑验收；有问题就 reject / retry`);
 			}
 			return roundFailed(text);
 		} catch (e) {
@@ -435,6 +478,62 @@ export class Runner {
 		return this.activeCount(agent) < agentLimits(this.opts.cfg, agent).concurrency;
 	}
 
+	// 验收通过：提交，按需要进入复核，否则交给你验收。attemptId 为 null 表示不是 AI 的一轮（regate）
+	async gatesPassed(t: Task, worker: string, attemptId: number | null, report: GateReport, text: string): Promise<void> {
+		const { cfg, store } = this.opts;
+		const sha = await commitAll(cfg.git, t.worktree!, `[${worker}] #${t.id} ${t.title}`, `${worker} worker`);
+		const warn = report.warnings.length ? `通过，但有 ${report.warnings.length} 处可疑改动需要你重点看` : null;
+		store.updateTask(t.id, { last_report: text, reason: warn });
+		store.addEvent(t.id, attemptId, 'info', 'gates-ok', `${worker} 验收通过，已提交 ${sha?.slice(0, 8) ?? '（无改动）'}`);
+		if (warn) store.addEvent(t.id, attemptId, 'warn', 'suspicious', report.warnings.join('\n'));
+		if (this.wantsReview(t, worker)) {
+			store.updateTask(t.id, { status: 'reviewing' });
+			store.addEvent(t.id, attemptId, 'info', 'review', '等待另一个 AI 复核');
+			this.log(`#${t.id} 验收通过（${worker}），等待复核`);
+			return;
+		}
+		return this.finishPassed(store.getTask(t.id)!, warn);
+	}
+
+	// 守卫要求人工检查后，你确认没问题：在原工作区只重跑一遍验收，不交给 AI、不算轮次。
+	// 通过就和正常通过一样（提交、复核或待验收）；不通过就留在“需要你处理”，附上新的报告
+	async regate(id: number): Promise<string> {
+		const { cfg, store } = this.opts;
+		const t = store.getTask(id);
+		if (!t) throw new Error(`找不到任务 #${id}`);
+		if (t.status !== 'needs_human') throw new Error(`只有“需要你处理”的任务可以重新验收，当前是 ${t.status}`);
+		if (t.kind === 'plan') throw new Error('拆分任务没有验收，不能重新验收');
+		const project = cfg.projects[t.project];
+		if (!project) throw new Error(`未知项目 ${t.project}`);
+		if (!t.worktree || !t.base_sha || !fs.existsSync(t.worktree)) throw new Error('工作区已经不在了，不能只重跑验收；请用 retry');
+		store.addEvent(t.id, null, 'info', 'regate', '你要求重新验收（只跑检查，不交给 AI）');
+		this.log(`#${t.id} 重新验收`);
+		const report = await runGates({
+			git: cfg.git,
+			worktree: t.worktree,
+			baseSha: t.base_sha,
+			allow: t.allow,
+			readonly: t.readonly,
+			protectedGlobs: [...DEFAULT_PROTECTED, ...(project.protected ?? [])],
+			maxFiles: project.maxFilesChanged ?? 30,
+			maxLines: project.maxLinesChanged ?? 2000,
+			commands: project.gates,
+			cargoTarget: workPaths(cfg).cargoTarget,
+		});
+		const text = formatReport(report);
+		// 跑验收期间你可能已经在别处 retry / cancel 了：以那边为准
+		if (store.getTask(t.id)?.status !== 'needs_human') return `#${t.id} 在重新验收期间状态变了，这次的结果不采用`;
+		if (report.ok) {
+			await this.gatesPassed(t, t.agent, null, report, text);
+			const now = store.getTask(t.id)!;
+			return `#${t.id} 重新验收通过，现在是“${now.status === 'reviewing' ? '复核中' : now.status === 'merged' ? '已合并' : '待验收'}”`;
+		}
+		const why = report.needsHuman ? `守卫仍要求人工检查（退出码 ${HUMAN_GATE_EXIT}）` : '重新验收没有通过';
+		store.updateTask(t.id, { last_report: text, reason: `${why}，请看验收报告` });
+		store.addEvent(t.id, null, 'warn', 'regate', `${why}\n${tail(text, 3000)}`);
+		return `#${t.id} ${why}：\n${text}`;
+	}
+
 	// 最终进入“待你验收”；子任务开了自动合并就接着合并
 	async finishPassed(t: Task, warn: string | null, opts: { noAutoMerge?: boolean } = {}): Promise<void> {
 		const { cfg, store } = this.opts;
@@ -466,12 +565,13 @@ export class Runner {
 			home,
 			logFile,
 			timeoutMs: Math.min(agentLimits(cfg, adapter.name).timeoutMinutes, 20) * 60_000,
-			audit: { worktree, sensitive: sensitiveDirs(cfg), allowedRead: [home, ...(this.opts.allowedRead ?? [])] },
+			audit: { worktree, sensitive: sensitiveDirs(cfg), allowedRead: [home, ...(this.opts.allowedRead ?? [])], readOnly: project?.readRoots ?? [] },
 			allowCommands: project ? [...project.gates.map((g) => g.cmd), project.selfCheck ?? ''].filter(Boolean) : [],
 			paid,
 			subagents: 0,
 			signal,
 			onAudit: (v, tool) => store.addEvent(t.id, attemptId, v.level === 'warn' ? 'warn' : 'error', `audit:${v.level}`, `${tool}：${v.reason}`),
+			onUsage: liveUsageWriter(store, attemptId),
 		});
 		store.finishAttempt(attemptId, {
 			outcome: r.outcome,
@@ -507,10 +607,10 @@ export class Runner {
 	}
 
 	// ---------- 判断难度 ----------
-	// 判断者：设置里选的那家 → 另一家 → DSH（允许时）。挑第一家没被额度挡住的；它正忙就等它
+	// 判断者：设置里选的那家 → 其余几家（Codex → Claude → Gemini 的顺序）→ DSH（允许时）。挑第一家没被额度挡住的；它正忙就等它
 	pickJudge(): string | null {
 		const tr = triageOf(this.opts.cfg);
-		const order = [tr.agent, tr.agent === 'codex' ? 'claude' : 'codex', ...(tr.dshFallback ? ['dsh'] : [])];
+		const order = [tr.agent, ...JUDGE_AGENTS.filter((a) => a !== tr.agent), ...(tr.dshFallback ? ['dsh'] : [])];
 		const a = order.find((x) => this.opts.adapters[x] && this.usable(x));
 		return a && this.hasSlot(a) ? a : null;
 	}
@@ -575,14 +675,15 @@ export class Runner {
 	// ---------- 复核 ----------
 	reviewers(worker: string): string[] {
 		const rv = reviewOf(this.opts.cfg);
-		const order = [rv.agent, ...(rv.fallback ? [rv.agent === 'claude' ? 'codex' : 'claude'] : [])];
+		// 换人的顺序见 REVIEW_ORDER：Claude ↔ Codex 先互换（和以前一样），Antigravity 的两家排在后面
+		const order = [rv.agent, ...(rv.fallback ? REVIEW_ORDER.filter((a) => a !== rv.agent) : [])];
 		// 不让一家复核自己做的
 		return order.filter((a) => a !== worker && this.opts.adapters[a]);
 	}
 
 	wantsReview(t: Task, worker: string): boolean {
 		const rv = reviewOf(this.opts.cfg);
-		if (!rv.enabled || t.kind === 'plan') return false;
+		if (!rv.enabled || t.kind === 'plan' || t.no_review) return false;
 		if (rv.scope === 'dsh' && worker !== 'dsh') return false;
 		return this.reviewers(worker).length > 0;
 	}
