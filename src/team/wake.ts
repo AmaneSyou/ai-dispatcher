@@ -199,7 +199,7 @@ async function discardLeaderChanges(runner: Runner, t: Task, dir: string): Promi
 	}
 }
 
-function rulesCtx(cfg: Config, team: TeamRow, members: MemberRow[]): RulesCtx {
+export function rulesCtx(cfg: Config, team: TeamRow, members: MemberRow[]): RulesCtx {
 	const lead = members.find((m) => m.role === 'leader');
 	return {
 		teamId: team.id,
@@ -210,6 +210,8 @@ function rulesCtx(cfg: Config, team: TeamRow, members: MemberRow[]): RulesCtx {
 		seats: members.filter((m) => m.role === 'member').map((m) => `${seatLabel(m)}${m.model ? `，${m.model}` : ''}`),
 		// 第 5d 步（I 节）：组长自己能不能联网 / 用本机工具（按组的开关 + 组长这家的能力）
 		switches: switchNotes({ ...switchesOf(team), agent: lead?.agent ?? '', tools: localToolGrants(cfg) }, 'leader'),
+		// v0.4.1：没勾“组长可以自己合主干”时，命令表里告诉组长 merge-main 会转给用户批
+		selfMerge: Boolean(Number(team.auto_merge_main)),
 	};
 }
 

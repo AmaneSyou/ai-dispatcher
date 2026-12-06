@@ -53,8 +53,9 @@ export const releaseBusy = (id: number): boolean => busy.has(id);
 // code：OK 成功；NOTHING 没东西可合 / 没版本可退；LIMIT 超过上限（只拦组长）；BUSY 上一次还没走完；
 // CONFLICT 冲突；GATES 验收没过；HUMAN 守卫要人看；CONFIRM 退回后验收没过、要你确认；GIT git 出错（可以过几分钟再试）；
 // TAGS 要打的标签名已经被别的提交占了（不改别人的标签，要你处理）；
-// PARTIAL 主干已经更新 / 已经退回，只差收尾（打标签、写记录）时出错，调度器会自己接着补，不要再合一次
-export type MainOutcome = { ok: boolean; code: string; text: string; release: ReleaseRow | null; report?: string | null };
+// PARTIAL 主干已经更新 / 已经退回，只差收尾（打标签、写记录）时出错，调度器会自己接着补，不要再合一次；
+// WAIT_USER 组长 / 收尾时的合主干要等你批（wait 写为什么：你退回过，或建组时没勾“组长可以自己合主干”）
+export type MainOutcome = { ok: boolean; code: string; text: string; release: ReleaseRow | null; report?: string | null; wait?: MergeWait };
 
 export const tagName = (teamId: number, n: number, kind: string): string => `team-${teamId}-v${n}-${kind}`;
 
@@ -255,16 +256,29 @@ export function rolledBackLatest(store: Store, teamId: number): ReleaseRow | nul
 }
 export const WAIT_USER = 'WAIT_USER';
 
+// 组长 / 收尾时的合主干为什么要等你批（v0.4.1 修：以前建组页“组长可以自己合主干”勾选框存进了 teams.auto_merge_main 却没人读，
+// 取消勾选组长照样能自己合）。两条都有时按“你退回过”算（它的提醒更要紧：再合会把退回的内容带回主干）
+export type MergeWait = { kind: 'rolled'; n: number } | { kind: 'manual' };
+export function mergeWait(store: Store, team: Pick<TeamRow, 'id' | 'auto_merge_main'>): MergeWait | null {
+	const rolled = rolledBackLatest(store, team.id);
+	if (rolled) return { kind: 'rolled', n: rolled.n };
+	if (!Number(team.auto_merge_main)) return { kind: 'manual' };
+	return null;
+}
+// 给人看的原因：who = 写给谁看（给你看写“你”，给组长看写“用户”）
+export const mergeWaitWhy = (w: MergeWait, who: '你' | '用户'): string => (w.kind === 'rolled' ? `${who}退回过第 ${w.n} 版` : `建组时${who}没让组长自己合主干`);
+
 // 组长的合主干改成“等你批”的那条请求（kind = merge_main、dst = user、state = pending；调度器不做，面板上给你一张
 // “批准合主干 / 不合”的置顶卡片）。批准 = 调度器替你发一条你自己的合主干请求；不合 = 告诉组长
-export function waitUserMergeRow(n: number, note: string | null): { dst: string; kind: string; state: string; body: string | null; data: Record<string, unknown>; plain: string } {
+// data.rolled = 你退回过第几版（没退回过就不写）；data.manual = 1：建组时没勾“组长可以自己合主干”
+export function waitUserMergeRow(w: MergeWait, note: string | null): { dst: string; kind: string; state: string; body: string | null; data: Record<string, unknown>; plain: string } {
 	return {
 		dst: 'user',
 		kind: 'merge_main',
 		state: 'pending',
 		body: note,
-		data: { by: 'leader', wait_user: 1, rolled: n },
-		plain: `【等你批】组长要把工作组分支合进主干（你退回过第 ${n} 版）${note ? `：${oneLine(note, 80)}` : ''}。批准了调度器才合`,
+		data: { by: 'leader', wait_user: 1, ...(w.kind === 'rolled' ? { rolled: w.n } : { manual: 1 }) },
+		plain: `【等你批】组长要把工作组分支合进主干（${mergeWaitWhy(w, '你')}）${note ? `：${oneLine(note, 80)}` : ''}。批准了调度器才合`,
 	};
 }
 // 有没有在等你批的组长合主干请求
@@ -281,9 +295,10 @@ async function doMergeMain(cfg: Config, store: Store, teamId: number, opts: Merg
 	if (!team) return no('NOT_FOUND', `没有工作组 #${teamId}`);
 	// 第 5b 步（冒烟 K6）：完成了的组，收尾时因为你退回过而没合的交接，你自己还能合（只有你）；取消了的组一律不合
 	if (team.status === 'cancelled' || (team.status === 'done' && opts.by !== 'user')) return no('BAD_ARGS', `工作组 #${teamId} 已经结束（${team.status}）`);
-	// 第 5b 步（冒烟 K6）：你退回过以后，组长 / 收尾时的合主干不自动做，等你批（不管请求是从哪来的，这里统一挡）
-	const rolled = opts.by === 'user' ? null : rolledBackLatest(store, team.id);
-	if (rolled) return no(WAIT_USER, `用户退回过第 ${rolled.n} 版：之后${opts.by === 'handoff' ? '收尾时' : '组长要求'}的合主干要等用户批准，调度器没有自动合`);
+	// 第 5b 步（冒烟 K6）：你退回过以后，组长 / 收尾时的合主干不自动做，等你批（不管请求是从哪来的，这里统一挡）；
+	// v0.4.1：建组时没勾“组长可以自己合主干”的组也一样
+	const wait = opts.by === 'user' ? null : mergeWait(store, team);
+	if (wait) return { ...no(WAIT_USER, `${mergeWaitWhy(wait, '用户')}：${wait.kind === 'rolled' ? '之后' : ''}${opts.by === 'handoff' ? '收尾时' : '组长要求'}的合主干要等用户批准，调度器没有自动合`), wait };
 	const project = cfg.projects[team.project];
 	if (!project) return no('BAD_ARGS', `工作组 #${teamId} 的项目 ${team.project} 不在设置里了`);
 	const repo = project.repo;

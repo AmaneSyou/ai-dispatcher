@@ -10,8 +10,8 @@
 // - 收尾出错（主干已经动了，只差标签 / 记录）不当成“过几分钟再合”，由这里发现卡住的记录后接着补；
 // - 组已经结束（done / cancelled）也能处理你的退回请求
 import type { TeamHub } from './hub.ts';
-import { mergeMain, recoverReleases, releaseBusy, rollbackRelease, rolledBackLatest, SimulatedCrash, WAIT_USER, waitingUserMerges, waitUserMergeRow } from './main-merge.ts';
-import type { MainOutcome } from './main-merge.ts';
+import { mergeMain, mergeWaitWhy, recoverReleases, releaseBusy, rollbackRelease, SimulatedCrash, WAIT_USER, waitingUserMerges, waitUserMergeRow } from './main-merge.ts';
+import type { MainOutcome, MergeWait } from './main-merge.ts';
 import { teamOf } from '../config.ts';
 import { oneLine } from './plain.ts';
 import type { MessageRow, ReleaseRow, TeamRow } from './store.ts';
@@ -134,7 +134,7 @@ async function runJob(hub: TeamHub, teamId: number, msgId: number): Promise<void
 	// 开始做时把版本记录号记进请求（和插入 / 改版本记录在同一个事务里）
 	const onStart = (rel: ReleaseRow) => setMessageData(store, msgId, { ...(getMessage(store, msgId)?.data ?? d), attempt_release: rel.id });
 	const finish = (out: MainOutcome, extra: Record<string, unknown> = {}) => {
-		setMessageData(store, msgId, { ...d, ...extra, attempt_release: null, result: out.text, code: out.code, report: out.report ?? null, release: out.release?.n ?? null });
+		setMessageData(store, msgId, { ...d, ...extra, attempt_release: null, result: out.text, code: out.code, report: out.report ?? null, release: out.release?.n ?? null, ...(out.wait ? { wait: out.wait.kind } : {}) });
 		setMessageState(store, msgId, 'done', iso(hub.now()));
 	};
 	// 做的时候抛出的意外错误（不是“模拟调度器被关掉”）：按 git 出错处理
@@ -164,15 +164,16 @@ async function runJob(hub: TeamHub, teamId: number, msgId: number): Promise<void
 	// 第 5b 步（冒烟 K6）：你退回过以后组长的合主干（组长发请求时还没退回、轮到它时已经退回了）：这条不做，改成一条等你批的请求。
 	// 收尾时调度器自己发的照常写结果（WAIT_USER），由 handoff.ts 处理（交接留在工作组分支里、不合主干，组照样完成）
 	if (out.code === WAIT_USER && !byUser && !byHandoff) {
-		const rolled = rolledBackLatest(store, teamId);
+		const why: MergeWait = out.wait ?? { kind: 'manual' };
 		tx(store, () => {
 			finish(out);
 			// 已经有一条在等你批就不再写（面板上不会出两张一样的卡片）
-			const wait = waitingUserMerges(store, teamId)[0] ?? insertMessage(store, teamId, { src: msg.src, ...waitUserMergeRow(rolled?.n ?? 0, note), created_at: at });
+			const wait = waitingUserMerges(store, teamId)[0] ?? insertMessage(store, teamId, { src: msg.src, ...waitUserMergeRow(why, note), created_at: at });
 			// 告诉组长的这条和等你批的那条是同一件事：时间线“全部”里只显示一条（第 5b 步挑错 面板 6）
-			markDup(store, insertMessage(store, teamId, { src: 'dispatcher', dst: 'leader', kind: 'system', state: 'logged', plain: `【合主干】${out.text}：已经转给用户在面板上批，批了调度器才合。用户退回过的内容不要原样再合，先用 notify 问用户`, created_at: at }), wait);
+			const tail = why.kind === 'rolled' ? '用户退回过的内容不要原样再合，先用 notify 问用户' : '可以用 notify 跟用户说明这一版改了什么';
+			markDup(store, insertMessage(store, teamId, { src: 'dispatcher', dst: 'leader', kind: 'system', state: 'logged', plain: `【合主干】${out.text}：已经转给用户在面板上批，批了调度器才合。${tail}`, created_at: at }), wait);
 		});
-		hub.runner.log(`工作组 #${teamId} 组长要合主干，用户退回过，改成等用户批`);
+		hub.runner.log(`工作组 #${teamId} 组长要合主干，${mergeWaitWhy(why, '用户')}，改成等用户批`);
 		return;
 	}
 	const tc = teamOf(cfg);

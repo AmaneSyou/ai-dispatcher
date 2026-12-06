@@ -14,7 +14,7 @@ import type { NewTeam } from './create.ts';
 import { approveTeamPlan, createTeam, pendingPlan, poolLines, TeamInputError } from './create.ts';
 import { teamLayout } from './dirs.ts';
 import { statusText, USER_COMMANDS } from './leader.ts';
-import { rolledBackLatest, tagName, waitingUserMerges } from './main-merge.ts';
+import { mergeWait, rolledBackLatest, tagName, waitingUserMerges } from './main-merge.ts';
 import { checkToolsDir, PermError, runDir, userDecide } from './perms.ts';
 import type { Decision } from './perms.ts';
 import { agentLabel, MEMBER_STATE_LABEL, oneLine, partyLabel, REQUEST_KIND_LABEL, safeText, seatLabel, seatShort } from './plain.ts';
@@ -51,7 +51,7 @@ export function listTeamsView(store: Store) {
 		project: t.project,
 		title: t.title,
 		status: t.status,
-		statusText: TEAM_STATUS_LABEL[t.status] ?? t.status,
+		statusText: teamStatusText(store, t),
 		reason: t.reason,
 		seats: membersOf(store, t.id).filter((m) => m.role === 'member').length,
 		// 等你处理：2 级申请、等你批的第一批活、给你的问题清单（第 4 步：同一个申请既有问题又有申请的只算一次）
@@ -208,6 +208,9 @@ export function decideWaitingMerge(store: Store, teamId: number, msgId: number, 
 	}
 	const at = new Date().toISOString();
 	const n = typeof m.data?.rolled === 'number' ? m.data.rolled : null;
+	// v0.4.1：建组时没勾“组长可以自己合主干”转来的（不是因为退回）：不提“退回过的内容”
+	const rolledText = n ? `（用户退回过第 ${n} 版）` : m.data?.manual ? '（建组时用户没让组长自己合主干）' : '';
+	const rolledTail = m.data?.manual ? '要合就按用户的意思改好' : '退回过的内容不要原样再合；要合就先按用户的意思改好';
 	// 第 5b 步挑错（面板 2）：“不合”可以写一句原因（不写也行），原样转给组长
 	const why = (reason ?? '').trim().slice(0, 2000);
 	tx(store, () => {
@@ -220,7 +223,7 @@ export function decideWaitingMerge(store: Store, teamId: number, msgId: number, 
 			kind: 'system',
 			state: 'new',
 			body: why || null,
-			plain: `【合主干】用户没批准这次合主干${n ? `（用户退回过第 ${n} 版）` : ''}：主干没动。${why ? `用户说：${oneLine(why, 300)}。` : '用户没写原因。'}退回过的内容不要原样再合；要合就先按用户的意思改好，用 notify 跟用户说清楚改了什么，再 merge-main`,
+			plain: `【合主干】用户没批准这次合主干${rolledText}：主干没动。${why ? `用户说：${oneLine(why, 300)}。` : '用户没写原因。'}${rolledTail}，用 notify 跟用户说清楚改了什么，再 merge-main`,
 			created_at: at,
 		});
 		markDup(store, toLeader, msgId);
@@ -236,20 +239,30 @@ export function hideDups<T extends { id: number; dupOf: number | null }>(list: T
 }
 
 // 收尾时调度器自己发的合主干拿到 WAIT_USER：没有转成等批卡片，交接留在工作组分支里（第 5b 步挑错 面板 5）
+// v0.4.1：建组时没勾“组长可以自己合主干”（data.wait = 'manual'）的另写一句
 const HANDOFF_WAIT_TEXT = '你退回过一版：收尾时不自动合主干，交接留在工作组分支里；要合就点“合主干”（主干没动）';
+const HANDOFF_WAIT_MANUAL = '建组时你没让组长自己合主干：收尾时不自动合主干，交接留在工作组分支里；要合就点“合主干”（主干没动）';
+const WAIT_USER_MANUAL = '建组时你没让组长自己合主干：组长要的这次合主干没有自动做，转成了红框里等你批的卡片（主干没动）';
+const waitUserText = (d: Record<string, unknown>): string => (d.by === 'handoff' ? (d.wait === 'manual' ? HANDOFF_WAIT_MANUAL : HANDOFF_WAIT_TEXT) : d.wait === 'manual' ? WAIT_USER_MANUAL : RESULT_CODE_LABEL.WAIT_USER);
 
-// 等批卡片上“这次要合的是什么”：你退回以后做完、合进工作组分支的活（第 5b 步挑错 面板 2）。空 = 退回以后组员没有新做完的活
-function sinceRollback(store: Store, teamId: number): string[] {
+// 等批卡片上“这次要合的是什么”（第 5b 步挑错 面板 2）：你退回过 → 退回以后做完、合进工作组分支的活；
+// 建组时没让组长自己合（v0.4.1）→ 上次合进主干以后（没合过就是建组以来）做完的活。空 = 那之后组员没有新做完的活
+function sinceRollback(store: Store, teamId: number, manual = false): string[] {
 	const rel = rolledBackLatest(store, teamId);
-	if (!rel) return [];
+	let after: string;
+	if (rel && !manual) after = rel.updated_at;
+	else if (manual) after = [...releasesOf(store, teamId)].reverse().find((r) => r.state === 'done')?.updated_at ?? '';
+	else return [];
 	return teamTasks(store, teamId)
-		.filter((t) => t.kind !== 'team-lead' && ['merged', 'accepted'].includes(t.status) && t.updated_at > rel.updated_at)
+		.filter((t) => t.kind !== 'team-lead' && ['merged', 'accepted'].includes(t.status) && t.updated_at > after)
 		.slice(0, 8)
 		.map((t) => `#${t.id} ${oneLine(t.title, 60)}`);
 }
 // 等批卡片上“批了会怎样、不批会怎样”（最要紧的后果写在卡片正文，不只藏在确认框里）
-const mergeWaitHint = (n: number | null): string =>
-	`批准：调度器先在临时副本里合并、跑全部验收、打包备份、打标签，都过了才更新主干——你退回的第 ${n ?? '?'} 版内容会一起回到主干（组长改过的地方按改过的）。不合：主干保持退回后的样子，组长会收到通知，按你的意思改好后再来问你`;
+const mergeWaitHint = (n: number | null, manual = false): string =>
+	manual
+		? '批准：调度器先在临时副本里合并、跑全部验收、打包备份、打标签，都过了才更新主干。不合：主干不动，组长会收到通知，按你的意思改好后再来问你'
+		: `批准：调度器先在临时副本里合并、跑全部验收、打包备份、打标签，都过了才更新主干——你退回的第 ${n ?? '?'} 版内容会一起回到主干（组长改过的地方按改过的）。不合：主干保持退回后的样子，组长会收到通知，按你的意思改好后再来问你`;
 
 // 完成了的组：收尾交接因为你退回过而没合进主干（finishTeam 记了 data.unmerged），之后也还没有哪一版合进去
 export function doneUnmerged(store: Store, teamId: number): boolean {
@@ -354,6 +367,12 @@ export const TEAM_STATUS_LABEL: Record<string, string> = {
 	done: '结束了',
 	cancelled: '取消了',
 };
+
+// v0.4.1：要等你批的组（退回过 / 建组时没勾“组长可以自己合主干”）收尾时不自动合主干，状态说明跟着改
+export function teamStatusText(store: Store, team: TeamRow): string {
+	if (team.status === 'wrapping' && mergeWait(store, team)) return '在收尾（不派新活，等手上的做完，然后组长写交接；不自动合主干，等你决定）';
+	return TEAM_STATUS_LABEL[team.status] ?? team.status;
+}
 
 export const TASK_STATUS_LABEL: Record<string, string> = {
 	pooled: '在任务池里排队',
@@ -599,7 +618,7 @@ function requestsView(store: Store, teamId: number) {
 			state: m.state,
 			done: m.state === 'done',
 			code,
-			codeText: code ? (code === 'WAIT_USER' && d.by === 'handoff' ? HANDOFF_WAIT_TEXT : (RESULT_CODE_LABEL[code] ?? code)) : m.state === 'pending' ? (typeof d.retry_at === 'string' ? '出错了，等一会儿自动再试' : '调度器在排队 / 在做') : null,
+			codeText: code ? (code === 'WAIT_USER' ? waitUserText(d) : (RESULT_CODE_LABEL[code] ?? code)) : m.state === 'pending' ? (typeof d.retry_at === 'string' ? '出错了，等一会儿自动再试' : '调度器在排队 / 在做') : null,
 			result: typeof d.result === 'string' ? d.result : null,
 			report: typeof d.report === 'string' ? d.report : null,
 			release: typeof d.release === 'number' ? d.release : null,
@@ -626,7 +645,9 @@ function alertsView(cfg: Config | undefined, store: Store, team: TeamRow, member
 		const w = getMessage(store, wid);
 		if (!w) continue;
 		const n = typeof w.data?.rolled === 'number' ? w.data.rolled : null;
-		out.push({ type: 'merge_wait', key: `merge-wait-${w.id}`, msgId: w.id, title: `组长要把工作组分支合进主干（你退回过第 ${n ?? '?'} 版）`, note: w.body ?? null, since: sinceRollback(store, team.id), hint: mergeWaitHint(n) });
+		// v0.4.1：建组时没勾“组长可以自己合主干”转来的（manual）：标题、“这次要合的是什么”、后果都不提退回
+		const manual = Boolean(w.data?.manual);
+		out.push({ type: 'merge_wait', key: `merge-wait-${w.id}`, msgId: w.id, manual, title: `组长要把工作组分支合进主干（${manual ? '建组时你没让组长自己合主干' : `你退回过第 ${n ?? '?'} 版`}）`, note: w.body ?? null, since: sinceRollback(store, team.id, manual), hint: mergeWaitHint(n, manual) });
 	}
 	const plan = pendingPlan(store, team);
 	if (plan) out.push({ type: 'plan', key: 'plan', title: '组长的第一批活等你看', summary: plan.summary, items: plan.items.map((x) => (x && typeof x === 'object' ? String((x as Record<string, unknown>).title ?? '') : String(x))) });
@@ -712,7 +733,7 @@ export function teamView(store: Store, id: number, after = 0, cfg?: Config, quot
 	const live = items.filter((t) => t.col !== 'dropped');
 	return {
 		team,
-		statusText: TEAM_STATUS_LABEL[team.status] ?? team.status,
+		statusText: teamStatusText(store, team),
 		ended,
 		members: members.map((m) => memberView(store, team, m, members, now, cfg, quota)),
 		pool: poolLines(store, id, 200),
@@ -740,6 +761,8 @@ export function teamView(store: Store, id: number, after = 0, cfg?: Config, quot
 		canRollback: !busy && Boolean(target),
 		// 你退回过、还没带回主干的那一版：现在点“合主干”会把它一起合回去（面板确认框里提醒，第 5b 步挑错 安全 4 / 面板 3）
 		rolledBack: rolledBackLatest(store, id)?.n ?? null,
+		// v0.4.1：建组时勾没勾“组长可以自己合主干”（面板“完成但没合”的说明按它写原因）
+		autoMergeMain: Boolean(Number(team.auto_merge_main)),
 		// 现在点“退回”会退的那一版（确认框里写的就是它；发请求时带上它的版本号，后台核对，第 4 步挑错）
 		rollbackTarget: target ? target.n : null,
 		progress: { total: live.length, inTeam: live.filter((t) => ['merged', 'accepted'].includes(t.status)).length, inMain: live.filter((t) => t.inMain).length },
@@ -783,7 +806,7 @@ function humanSummary(store: Store, team: TeamRow, members: MemberRow[], items: 
 	const toUser = asks.filter((a) => a.kind === 'request' && a.dst === 'user').length;
 	const toLead = asks.filter((a) => a.kind === 'request' && a.dst !== 'user').length;
 	return [
-		`工作组 #${team.id}「${team.title}」：${TEAM_STATUS_LABEL[team.status] ?? team.status}${team.reason ? `（${team.reason}）` : ''}`,
+		`工作组 #${team.id}「${team.title}」：${teamStatusText(store, team)}${team.reason ? `（${team.reason}）` : ''}`,
 		'座位：',
 		...members.filter((m) => m.role === 'member').map((m) => `- ${seatLabel(m)}：${MEMBER_STATE_LABEL[m.state] ?? m.state}${m.current_task_id ? `，在做 #${m.current_task_id}` : ''}${m.last_progress ? `，${oneLine(m.last_progress, 60)}` : ''}`),
 		'任务池：',
@@ -797,7 +820,7 @@ function humanSummary(store: Store, team: TeamRow, members: MemberRow[], items: 
 export function teamsBrief(store: Store) {
 	return listTeams(store)
 		.filter((t) => !ENDED_TEAM.includes(t.status))
-		.map((t) => ({ id: t.id, title: t.title, project: t.project, status: t.status, statusText: TEAM_STATUS_LABEL[t.status] ?? t.status, needsYou: needsYouCount(store, t.id), progress: progressOf(store, t.id) }));
+		.map((t) => ({ id: t.id, title: t.title, project: t.project, status: t.status, statusText: teamStatusText(store, t), needsYou: needsYouCount(store, t.id), progress: progressOf(store, t.id) }));
 }
 
 function needsYouCount(store: Store, teamId: number): number {

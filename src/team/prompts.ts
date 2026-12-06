@@ -61,6 +61,8 @@ export type RulesCtx = {
 	seats?: string[];
 	// 第 5d 步（I 节）：按开关生成的“联网查资料 / 本机工具”说明（caps.ts switchNotes），没有就不写
 	switches?: string;
+	// v0.4.1：建组时勾没勾“组长可以自己合主干”（不写 = 勾了）；没勾时组长命令表里说明 merge-main 会转给用户批
+	selfMerge?: boolean;
 };
 
 const H = 'node .hive/hive.mjs';
@@ -140,7 +142,7 @@ export function teamReminder(): string {
 }
 
 // 组长命令表（第 3b 步起全部接上；第 22A 节的 notify 也在这里）
-export function leaderCommands(): string {
+export function leaderCommands(selfMerge = true): string {
 	return `## 组长命令（在当前目录运行）
 ${H} answer --file .hive/drafts/answers.md   一次答完多个问题、批多个申请（按 ## Q12 / ## R5 分段，R 段第一行写 批准 或 拒绝）
 ${H} answer Q12 --file .hive/drafts/a.md     只答一个问题
@@ -181,7 +183,7 @@ ${EXIT_CODES}
 派活前调度器会查那个座位的额度：预计不够就先不派、告诉你；组员做到一半额度用完会停下、叫醒你，你用 assign 改派给别人，并用 notify 告诉用户谁换成了谁、哪件、为什么。
 合主干（merge-main）：调度器在临时副本里合并、跑全部验收，打包备份、打标签后才更新主干，没过就不动主干并告诉你；
 用户可以一键退回（只有用户能退回）。改动太大（超过设置的文件数 / 行数）、离上次太近、次数到上限时会拒绝，原因会告诉你；收尾（wrap）以后不再派新活，但改派的、停下要人接着做的照样派。
-用户退回过的内容不要原样再合，先用 notify 问用户（说清这次改了什么、和退回的那一版有什么不同）。用户退回过以后，你的 merge-main 不会自动执行，要等用户在面板上批准（退出码 2）；收尾时也不会自动合主干，交接留在工作组分支里由用户决定。`;
+用户退回过的内容不要原样再合，先用 notify 问用户（说清这次改了什么、和退回的那一版有什么不同）。用户退回过以后，你的 merge-main 不会自动执行，要等用户在面板上批准（退出码 2）；收尾时也不会自动合主干，交接留在工作组分支里由用户决定。${selfMerge ? '' : '\n这个组建组时用户没让组长自己合主干：你的 merge-main 一律转给用户在面板上批（退出码 2），收尾时也不自动合主干。想合时先用 notify 跟用户说明这一版改了什么。'}`;
 }
 
 // 组长版组规（第一轮、换会话重建时完整出现）
@@ -208,7 +210,7 @@ ${LEADER_AUDIT_NOTE}
 ${c.switches ? `
 ${c.switches}
 ` : ''}
-${leaderCommands()}`;
+${leaderCommands(c.selfMerge !== false)}`;
 }
 
 // ---------- 组长的三种提示词（第 9.4、9.6、10.2 节） ----------
@@ -493,6 +495,8 @@ export type HandoffCtx = {
 	// 关键时间线（最多 60 行）
 	timeline: string[];
 	chatLog: string;
+	// 收尾时不自动合主干的原因（要等用户批的组）；null / 不写 = 照常合
+	noMerge?: string | null;
 };
 
 // 组员都做完了、叫组长写交接的那一轮（同一会话续聊；换了新会话也能看懂）
@@ -513,7 +517,7 @@ export function handoffPrompt(c: HandoffCtx): string {
 ## 怎么交（二选一）
 - 先用你的写文件工具（Write 之类，不要用 cat > 这类 shell 命令）把内容写进 .hive/drafts/交接.md，再运行 node .hive/hive.mjs handoff --file .hive/drafts/交接.md；
 - 或者直接把整份交接放在最后回复里的一个 \`\`\`markdown 代码块里。
-调度器会把它提交进 docs/工作组交接/${c.teamId}.md、复制到共享区\\交接.md，再把工作组分支合进主干。
+调度器会把它提交进 docs/工作组交接/${c.teamId}.md、复制到共享区\\交接.md，${c.noMerge ? `提交在工作组分支上；${c.noMerge}，收尾时不自动合进主干，合不合由用户决定。` : '再把工作组分支合进主干。'}
 这一轮不要加活、不要派活、不要改代码（你在目录里改的别的文件都会被丢掉）。
 
 ## 合进来的活

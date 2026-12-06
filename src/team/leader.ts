@@ -20,7 +20,7 @@ import { defang } from '../prompts.ts';
 import { hivePaths, hiveUnsafe } from './dirs.ts';
 import type { TeamHub } from './hub.ts';
 import { startReleaseJobs } from './jobs.ts';
-import { newDrops, rolledBackLatest, waitingUserMerges, waitUserMergeRow } from './main-merge.ts';
+import { mergeWait, mergeWaitWhy, newDrops, waitingUserMerges, waitUserMergeRow } from './main-merge.ts';
 import { atomicWrite, normClaimPath } from './paths.ts';
 import { freeSeat, pooledItem, reassignItem, remergeItem } from './pool.ts';
 import { decideRequest, expireUserRequests, PermError, requestHandler, seatRunning, startApprovedRuns, unblockSeat } from './perms.ts';
@@ -674,9 +674,11 @@ function leadHandoff(ctx: CmdCtx): CmdOutcome {
 	const text = bodyOf(ctx);
 	if (text.replace(/[#>\-\s]/g, '').length < 20) return fail(ctx, 'BAD_ARGS', `交接内容是空的或太短：先写进 .hive/drafts/交接.md（5 节：做了什么、重要决定、踩过的坑、没做完的、给下一个组长的建议），再运行 ${H} handoff --file .hive/drafts/交接.md`);
 	if (team.handoff_path) return fail(ctx, 'DENIED', '交接已经写好提交了，这次的没收');
+	// v0.4.1：要等用户批的组（退回过 / 建组时没勾“组长可以自己合主干”），收尾时不自动合主干
+	const wait = mergeWait(ctx.store, team);
 	return {
 		row: { dst: 'dispatcher', kind: 'lead_handoff', state: 'logged', body: text.slice(0, 40_000), plain: `【交接】组长交了收尾交接（${text.length} 字）` },
-		reply: reply(true, 'OK', '收下了：调度器会把它提交进 docs/工作组交接/ 并合进主干。这一轮可以结束了'),
+		reply: reply(true, 'OK', wait ? `收下了：调度器会把它提交进工作组分支的 docs/工作组交接/；${mergeWaitWhy(wait, '用户')}，不自动合进主干，合不合由用户决定。这一轮可以结束了` : '收下了：调度器会把它提交进 docs/工作组交接/ 并合进主干。这一轮可以结束了'),
 	};
 }
 
@@ -684,16 +686,27 @@ function leadHandoff(ctx: CmdCtx): CmdOutcome {
 
 function mergeMainCmd(ctx: CmdCtx): CmdOutcome {
 	const { store, team } = ctx;
-	if (waitingUserMerges(store, team.id).length) return fail(ctx, 'BUSY', '上一次合主干的请求还在等用户批（用户退回过以后，合主干要用户批准），等用户决定；可以用 notify 跟用户说明这一版改了什么');
+	if (waitingUserMerges(store, team.id).length) {
+		const w = mergeWait(store, team);
+		const why = !w ? '' : w.kind === 'rolled' ? '（用户退回过以后，合主干要用户批准）' : '（建组时用户没让组长自己合主干）';
+		return fail(ctx, 'BUSY', `上一次合主干的请求还在等用户批${why}，等用户决定；可以用 notify 跟用户说明这一版改了什么`);
+	}
 	const pending = store.db.prepare(`select id from team_messages where team_id = ? and kind in ('merge_main', 'rollback_req') and state = 'pending' limit 1`).get(team.id);
 	if (pending) return fail(ctx, 'BUSY', '上一次合主干 / 退回还在处理，等它有结果再说（结果会告诉你）');
 	const note = bodyOf(ctx) || posOf(ctx).join(' ').trim() || argStr(ctx.msg.args.note, 2000);
-	// 第 5b 步（冒烟 K6）：用户退回过（退回的内容还没被用户批准合回去）：不自动合，改成等用户批
-	const rolled = rolledBackLatest(store, team.id);
-	if (rolled)
+	// 第 5b 步（冒烟 K6）：用户退回过（退回的内容还没被用户批准合回去）：不自动合，改成等用户批；
+	// v0.4.1：建组时没勾“组长可以自己合主干”的组也一样
+	const wait = mergeWait(store, team);
+	if (wait)
 		return {
-			row: waitUserMergeRow(rolled.n, note || null),
-			reply: reply(true, 'TO_USER', `用户退回过第 ${rolled.n} 版：这次合主干要等用户在面板上批准，批了调度器才合（结果会告诉你）。用户退回过的内容不要原样再合；先用 notify 告诉用户这一版改了什么、和退回的那一版有什么不同`),
+			row: waitUserMergeRow(wait, note || null),
+			reply: reply(
+				true,
+				'TO_USER',
+				wait.kind === 'rolled'
+					? `用户退回过第 ${wait.n} 版：这次合主干要等用户在面板上批准，批了调度器才合（结果会告诉你）。用户退回过的内容不要原样再合；先用 notify 告诉用户这一版改了什么、和退回的那一版有什么不同`
+					: '建组时用户没让组长自己合主干：这次合主干转给用户在面板上批，批了调度器才合（结果会告诉你）。可以用 notify 跟用户说明这一版改了什么',
+			),
 		};
 	return {
 		row: { dst: 'dispatcher', kind: 'merge_main', state: 'pending', body: note || null, data: { by: 'leader', tries: 0 }, plain: `【合主干】组长要把工作组分支合进项目主干${note ? `：${oneLine(note, 80)}` : ''}` },
@@ -713,6 +726,16 @@ function remerge(ctx: CmdCtx): CmdOutcome {
 	return { row: { dst: 'all', kind: 'system', state: 'logged', task_id: t.id, plain: `【合并】组长让调度器把 ${taskLabel(t)}再合一次（不跑 AI）` }, reply: reply(true, 'OK', text) };
 }
 
+// v0.4.1：收尾回执里“合主干”那半句按组的情况说（要等用户批的组收尾时不自动合）
+function wrapMergeText(store: Store, team: TeamRow, who: '你' | '用户'): string {
+	const w = mergeWait(store, team);
+	return w ? `交接提交进工作组分支；${mergeWaitWhy(w, who)}，收尾时不自动合主干，合不合由${who}决定` : '调度器再把工作组分支（连同交接）合主干';
+}
+function wrapEndText(store: Store, team: TeamRow, who: '你' | '用户'): string {
+	const w = mergeWait(store, team);
+	return w ? `交接提交进工作组分支后组就结束了（${mergeWaitWhy(w, who)}，不自动合主干）` : '合进主干后组就结束了';
+}
+
 function wrapUp(ctx: CmdCtx): CmdOutcome {
 	const { store, team } = ctx;
 	// 第 5 步：预算挡着的时候你点“收尾” = 不加预算、就这样结束（挑错 正确性 4）：收尾不再等被预算叫停的活，
@@ -721,7 +744,7 @@ function wrapUp(ctx: CmdCtx): CmdOutcome {
 	const forceText = '预算用完了：组长不会再被叫醒，交接由调度器按记录整理；被预算叫停、做到一半的活不再接着做，改动另存成 drop 分支';
 	if (team.status === 'wrapping') {
 		if (force && !budgetWrapForced(store, team.id))
-			return { row: { dst: 'all', kind: 'wrap', state: 'logged', data: { budget_force: 1 }, plain: `【收尾】用户说不加预算了，就这样收尾：${forceText}` }, reply: reply(true, 'OK', `好的，就这样收尾。${forceText}；合进主干后组就结束了`) };
+			return { row: { dst: 'all', kind: 'wrap', state: 'logged', data: { budget_force: 1 }, plain: `【收尾】用户说不加预算了，就这样收尾：${forceText}` }, reply: reply(true, 'OK', `好的，就这样收尾。${forceText}；${wrapEndText(store, team, '你')}`) };
 		return { row: { dst: 'leader', kind: 'system', state: 'done', plain: `【系统】${boss(ctx)}又说了一次收尾` }, reply: reply(true, 'OK', '已经在收尾了') };
 	}
 	// 第 5 步：预算用完停下的组（budget）也能收尾
@@ -743,7 +766,7 @@ function wrapUp(ctx: CmdCtx): CmdOutcome {
 	const byUser = ctx.by === 'user';
 	return {
 		row: { dst: 'all', kind: 'wrap', state: 'logged', plain, data: force ? { budget_force: 1 } : null },
-		reply: reply(true, 'OK', `${plain.replace(/^【收尾】/, '')}。手上的做完后${force ? '调度器整理' : '组长写'}收尾交接，调度器再把工作组分支（连同交接）合主干；${byUser ? '想现在就合主干就点“合主干”按钮' : '想现在就合主干就 merge-main'}`),
+		reply: reply(true, 'OK', `${plain.replace(/^【收尾】/, '')}。手上的做完后${force ? '调度器整理' : '组长写'}收尾交接，${wrapMergeText(store, team, byUser ? '你' : '用户')}；${byUser ? '想现在就合主干就点“合主干”按钮' : `想现在就合主干就 merge-main${mergeWait(store, team) ? '（会转给用户批）' : ''}`}`),
 		after: (id) => {
 			if (byUser && !drops.length) return;
 			// 第 5b 步（冒烟 K3）：收尾是纯通知（card: false），不做成置顶卡片；时间线里和上面那条合成一条

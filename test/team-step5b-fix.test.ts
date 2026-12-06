@@ -120,7 +120,7 @@ async function wrapToDone(env: Env, fx: TeamFixture, runner: Runner, jobs: { key
 }
 
 // 等你批的组长合主干（和组长发 merge-main 时写的一样）
-const waitRow = (env: Env, teamId: number, note: string | null = null) => insertMessage(env.store, teamId, { src: 'leader', ...waitUserMergeRow(1, note), created_at: iso() });
+const waitRow = (env: Env, teamId: number, note: string | null = null) => insertMessage(env.store, teamId, { src: 'leader', ...waitUserMergeRow({ kind: 'rolled', n: 1 }, note), created_at: iso() });
 
 // ---------- 正确性 1：开工前的准备阶段被退出打断，不当成“打断了一轮” ----------
 

@@ -1,7 +1,7 @@
 {
 	"name": "ai-dispatcher",
 	"private": true,
-	"version": "0.4.0",
+	"version": "0.4.1",
 	"description": "本地 AI 任务调度器：DSH 跑批量任务，Claude/Codex 负责疑难与复核，人负责最终验收",
 	"type": "module",
 	"engines": {

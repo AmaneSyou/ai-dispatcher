@@ -26,7 +26,8 @@ import { dropTemp, serial, tempWorktree } from '../merge.ts';
 import { run } from '../util.ts';
 import { teamLayout } from './dirs.ts';
 import type { TeamHub } from './hub.ts';
-import { rolledBackLatest, WAIT_USER, waitingUserMerges } from './main-merge.ts';
+import { mergeWait, mergeWaitWhy, WAIT_USER, waitingUserMerges } from './main-merge.ts';
+import type { MergeWait } from './main-merge.ts';
 import { activeMergeTemps, checkedOutAt } from './merge-team.ts';
 import { atomicWrite } from './paths.ts';
 import { oneLine, taskLabel } from './plain.ts';
@@ -137,7 +138,7 @@ export function handoffTick(hub: TeamHub, team0: TeamRow, now: number): void {
 		if (team.reason !== BUDGET_WRAP_WAIT) updateTeam(store, team.id, { reason: BUDGET_WRAP_WAIT }, iso(now));
 		return;
 	}
-	if (team.reason === BUDGET_WRAP_WAIT) updateTeam(store, team.id, { reason: '在收尾：等手上的做完，然后写交接、合进主干' }, iso(now));
+	if (team.reason === BUDGET_WRAP_WAIT) updateTeam(store, team.id, { reason: mergeWait(store, team) ? '在收尾：等手上的做完，然后写交接（不自动合主干，等你决定）' : '在收尾：等手上的做完，然后写交接、合进主干' }, iso(now));
 	if (membersBusy(hub, team)) {
 		if (team.handoff_at) updateTeam(store, team.id, { handoff_at: null }, iso(now));
 		return;
@@ -213,7 +214,8 @@ function afterWritten(hub: TeamHub, team: TeamRow, now: number): void {
 	if (code === 'OK' || code === 'NOTHING' || code === 'PARTIAL') return finishTeam(hub, team, m, at);
 	// 第 5b 步（冒烟 K6）：你退回过（之后还没有新版本合进去）：收尾不自动合主干、也不停下等你批（收尾要能结束）。
 	// 交接已经提交进工作组分支了；组照样完成，告诉你“交接在工作组分支里，要合就点合主干”
-	if (code === WAIT_USER) return finishTeam(hub, team, m, at, rolledBackLatest(store, team.id)?.n ?? 0);
+	// v0.4.1：建组时没勾“组长可以自己合主干”的组也一样（交接留在工作组分支里，由你决定）
+	if (code === WAIT_USER) return finishTeam(hub, team, m, at, mergeWait(store, team) ?? (m.data?.wait === 'manual' ? { kind: 'manual' } : { kind: 'rolled', n: 0 }));
 	// 合到一半调度器被关掉（重启后记成 INTERRUPTED）：不是出错，自动再合（最多 HANDOFF_MERGE_RESUMES 次），不用你点（挑错 正确性 11）。
 	// 真有问题的（冲突、验收没过）再合一次会拿到真正的原因，照下面停下交给你
 	if (code === 'INTERRUPTED' && interruptedMerges(store, team.id) <= HANDOFF_MERGE_RESUMES) {
@@ -249,8 +251,8 @@ function requestHandoffMerge(store: Store, teamId: number, at: string): void {
 }
 
 // 组完成：组长、组员都不再续；没开工的活留在任务池（不删）
-// rolled = 你退回过第几版、所以这次收尾没合主干（第 5b 步，冒烟 K6）；null = 照常（合了或者没东西可合）
-function finishTeam(hub: TeamHub, team: TeamRow, m: MessageRow, at: string, rolled: number | null = null): void {
+// wait = 收尾为什么没合主干：你退回过第几版（第 5b 步，冒烟 K6），或建组时没勾“组长可以自己合主干”（v0.4.1）；null = 照常（合了或者没东西可合）
+function finishTeam(hub: TeamHub, team: TeamRow, m: MessageRow, at: string, wait: MergeWait | null = null): void {
 	const { store } = hub;
 	tx(store, () => {
 		const cur = getTeam(store, team.id);
@@ -276,12 +278,16 @@ function finishTeam(hub: TeamHub, team: TeamRow, m: MessageRow, at: string, roll
 		}
 		// 退回时“工作组先暂停了，要继续就点继续”的卡片：组都完成了，收起来（第 5b 步挑错 面板 8）
 		seeNotices(store, team.id, 'rollback', at);
-		if (rolled != null) {
+		if (wait != null) {
 			// 没合主干：交接在工作组分支里。这条是要你决定的事（要不要合），做成置顶卡片（不是纯通知）。
 			// 第 5b 步挑错（安全 3）：给全组的那条不写命令行（只有用户能合）；（安全 4 / 面板 3）给你的那条写明合主干会把你退回的那一版一起带回主干
-			const head = `【完成】工作组 #${team.id}「${team.title}」完成了，但没有合进主干：你退回过第 ${rolled} 版，收尾时调度器不自动合。收尾交接提交在工作组分支 ${team.team_branch} 的 ${handoffRel(team.id)}（共享区\\交接.md 有一份）。`;
-			const all = insertMessage(store, team.id, { src: 'dispatcher', dst: 'all', kind: 'wrap', state: 'logged', plain: `${head}要不要合主干由用户决定`, data: { unmerged: 1, rolled }, created_at: at });
-			const plainU = `${head}注意：工作组分支里还带着你退回的第 ${rolled} 版，点“合主干”会连它一起合回主干（不只是交接）。要合就点工作组页上的“合主干”（命令行：dispatch team merge-main ${team.id}）；只想看交接，打开共享区\\交接.md 就行，不用合；不合的话主干保持你退回后的样子`;
+			const head = `【完成】工作组 #${team.id}「${team.title}」完成了，但没有合进主干：${mergeWaitWhy(wait, '你')}，收尾时调度器不自动合。收尾交接提交在工作组分支 ${team.team_branch} 的 ${handoffRel(team.id)}（共享区\\交接.md 有一份）。`;
+			const all = insertMessage(store, team.id, { src: 'dispatcher', dst: 'all', kind: 'wrap', state: 'logged', plain: `${head}要不要合主干由用户决定`, data: { unmerged: 1, ...(wait.kind === 'rolled' ? { rolled: wait.n } : { manual: 1 }) }, created_at: at });
+			const how = `要合就点工作组页上的“合主干”（命令行：dispatch team merge-main ${team.id}）；只想看交接，打开共享区\\交接.md 就行，不用合`;
+			const plainU =
+				wait.kind === 'rolled'
+					? `${head}注意：工作组分支里还带着你退回的第 ${wait.n} 版，点“合主干”会连它一起合回主干（不只是交接）。${how}；不合的话主干保持你退回后的样子`
+					: `${head}${how}；不合的话主干保持现在的样子`;
 			const mine = insertMessage(store, team.id, { src: 'dispatcher', dst: 'user', kind: 'notice_user', state: 'logged', plain: plainU, data: { unmerged: 1, tray: '工作组完成了（没合主干）', trayBody: `「${oneLine(team.title, 30)}」完成了：交接在工作组分支里，要合就点合主干` }, created_at: at });
 			markDup(store, all, mine);
 			return;
@@ -328,8 +334,8 @@ async function writeHandoffJob(hub: TeamHub, teamId: number, why: string): Promi
 			updateTeam(store, teamId, { handoff_path: shared }, at());
 			const src = { leader: '组长交的', reply: '组长写在最后回复里的', machine: '调度器按记录整理的（组长没写）', existing: '上次已经提交进工作组分支的那份' }[content.source];
 			// 你退回过（第 5b 步挑错 面板 5）：收尾时不自动合主干，这里就别写“接着合进主干”
-			const rolled = rolledBackLatest(store, teamId);
-			const next = rolled ? `你退回过第 ${rolled.n} 版，这次不自动合进主干（交接留在工作组分支里，要不要合由用户决定）` : '接着合进主干';
+			const wait = mergeWait(store, cur);
+			const next = wait ? `${mergeWaitWhy(wait, '你')}，这次不自动合进主干（交接留在工作组分支里，要不要合由用户决定）` : '接着合进主干';
 			insertMessage(store, teamId, { src: 'dispatcher', dst: 'all', kind: 'system', state: 'logged', plain: `【交接】收尾交接写好了（${src}${why ? `；${why}` : ''}）：提交进了工作组分支的 ${handoffRel(teamId)}，共享区\\交接.md 有一份。${next}`, body: content.text, created_at: at() });
 			requestHandoffMerge(store, teamId, at());
 		});
@@ -485,6 +491,11 @@ export function handoffCtx(store: Store, team: TeamRow, chatLog: string): Handof
 		issuesOpen: issues.filter((i) => i.state === 'open').map((i) => oneLine(i.title, 120)),
 		timeline: keyTimeline(store, team.id),
 		chatLog,
+		// v0.4.1：要等用户批的组收尾时不自动合主干（提示词里照实说）
+		noMerge: (() => {
+			const w = mergeWait(store, team);
+			return w ? mergeWaitWhy(w, '用户') : null;
+		})(),
 	};
 }
 
@@ -672,7 +683,7 @@ export function allDoneTick(hub: TeamHub, team0: TeamRow, now: number): void {
 			const cur = getTeam(store, team.id);
 			if (!cur || cur.status !== 'running') return;
 			updateTeam(store, team.id, { status: 'wrapping', reason: `活都做完了，提醒了组长 ${sent.length} 次它都没加新活：调度器自动收尾` }, at);
-			insertMessage(store, team.id, { src: 'dispatcher', dst: 'all', kind: 'wrap', state: 'logged', plain: `【收尾】活都做完了，提醒了组长 ${sent.length} 次它都没加新活：调度器自动收尾（组长写完交接后合进主干，组就完成了）`, created_at: at });
+			insertMessage(store, team.id, { src: 'dispatcher', dst: 'all', kind: 'wrap', state: 'logged', plain: `【收尾】活都做完了，提醒了组长 ${sent.length} 次它都没加新活：调度器自动收尾（${mergeWait(store, cur) ? '组长写完交接、提交进工作组分支后组就完成了；不自动合主干，等你决定' : '组长写完交接后合进主干，组就完成了'}）`, created_at: at });
 		});
 		return;
 	}

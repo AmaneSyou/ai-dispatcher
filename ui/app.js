@@ -1393,7 +1393,9 @@ function drawTop(v) {
 			h('details', { class: 'tmsummary', open: teamUi.summaryOpen, ontoggle: (e) => (teamUi.summaryOpen = e.target.open) }, h('summary', { text: '全组概况' }), h('pre', { text: v.summary })),
 		);
 		// 第 5b 步（冒烟 K6）：收尾时因为你退回过而没合的交接，组结束了你还能自己合
-		if (v.ended && v.doneUnmerged) kids.push(h('p', { class: 'hint', text: `这个组已经完成，但收尾交接留在工作组分支里没合进主干（你退回过${v.rolledBack ? `第 ${v.rolledBack} 版` : '一版'}，收尾时不自动合）。点“合主干”会连你退回的那一版一起合回主干，不只是交接；只想看交接，打开共享区\\交接.md 就行。也照样能退回已经合进主干的版本。` }));
+		// v0.4.1：建组时没勾“组长可以自己合主干”（没退回过）的组，收尾也不自动合：原因照实写，不提退回
+		if (v.ended && v.doneUnmerged && !v.rolledBack && v.autoMergeMain === false) kids.push(h('p', { class: 'hint', text: '这个组已经完成，但收尾交接留在工作组分支里没合进主干（建组时你没让组长自己合主干，收尾时也不自动合）。要合就点“合主干”；只想看交接，打开共享区\\交接.md 就行。也照样能退回已经合进主干的版本。' }));
+		else if (v.ended && v.doneUnmerged) kids.push(h('p', { class: 'hint', text: `这个组已经完成，但收尾交接留在工作组分支里没合进主干（你退回过${v.rolledBack ? `第 ${v.rolledBack} 版` : '一版'}，收尾时不自动合）。点“合主干”会连你退回的那一版一起合回主干，不只是交接；只想看交接，打开共享区\\交接.md 就行。也照样能退回已经合进主干的版本。` }));
 		else if (v.ended) kids.push(h('p', { class: 'hint', text: '这个组已经结束：不能再合主干，但照样能退回已经合进主干的版本。' }));
 		if (t.status === 'needs_you' && !t.start_sha) kids.push(h('p', { class: 'warnbox', text: '这个组在建组那一步就出错了（还没有工作组分支），没法继续。看上面的原因，取消这个组以后重新建一个。' }));
 	}
@@ -1573,15 +1575,16 @@ function alertCard(a, v) {
 			h('div', { class: 'ah', text: a.title }),
 			// 第 5b 步挑错（面板 2）：这次要合的是什么——组长的说明（没写就明说）、你退回以后做完的活
 			h('pre', { class: 'q', text: a.note ? `组长写的说明：${a.note}` : '组长没写说明（可以点“不合”，让它先用 notify 说清楚改了什么）' }),
-			h('div', { class: 'sub', text: a.since && a.since.length ? `你退回以后做完、合进工作组分支的活：${a.since.join('、')}` : '你退回以后组员没有新做完的活：组长可能没改你退回的内容' }),
+			// v0.4.1：a.manual = 建组时没勾“组长可以自己合主干”转来的（不是因为退回），文字不提退回
+			h('div', { class: 'sub', text: a.manual ? (a.since && a.since.length ? `上次合进主干以后做完、合进工作组分支的活：${a.since.join('、')}` : '上次合进主干以后组员没有新做完的活') : a.since && a.since.length ? `你退回以后做完、合进工作组分支的活：${a.since.join('、')}` : '你退回以后组员没有新做完的活：组长可能没改你退回的内容' }),
 			a.hint ? h('div', { class: 'sub', text: a.hint }) : null,
 			h(
 				'div',
 				{ class: 'actions' },
-				btn('批准合主干', 'primary', () => confirm('批准组长把工作组分支合进主干？\n你之前退回过的内容如果组长没改，这次会原样合回去。\n调度器照样先在临时副本里合并、跑全部验收、打包备份、打标签，都过了才更新主干。') && teamAct(() => teamApi(`/merge-wait/${a.msgId}`, { approve: true }))),
+				btn('批准合主干', 'primary', () => confirm(a.manual ? '批准组长把工作组分支合进主干？\n调度器照样先在临时副本里合并、跑全部验收、打包备份、打标签，都过了才更新主干。' : '批准组长把工作组分支合进主干？\n你之前退回过的内容如果组长没改，这次会原样合回去。\n调度器照样先在临时副本里合并、跑全部验收、打包备份、打标签，都过了才更新主干。') && teamAct(() => teamApi(`/merge-wait/${a.msgId}`, { approve: true }))),
 				btn('不合', '', () => {
 					// 原因可以不写，原样转给组长；点“取消”就什么都不做
-					const reason = prompt('不合：主干保持退回后的样子，组长会收到通知、按你的意思改好后再来问你。\n\n想告诉组长为什么不合、要怎么改（可以不写）：', '');
+					const reason = prompt(`不合：主干${a.manual ? '不动' : '保持退回后的样子'}，组长会收到通知、按你的意思改好后再来问你。\n\n想告诉组长为什么不合、要怎么改（可以不写）：`, '');
 					if (reason === null) return;
 					teamAct(() => teamApi(`/merge-wait/${a.msgId}`, { approve: false, reason }));
 				}),
@@ -2026,7 +2029,7 @@ function drawNew() {
 				{ class: 'subset' },
 				h('legend', { text: '规则' }),
 				h('label', { class: 'inline' }, review, '组员做完的活先让另一个 AI 复核（按设置里的复核开关）'),
-				h('label', { class: 'inline' }, autoMerge, '组长可以自己合主干（照样先复检、打包备份、打标签；有大小 / 次数上限）'),
+				h('label', { class: 'inline' }, autoMerge, '组长可以自己合主干（照样先复检、打包备份、打标签；有大小 / 次数上限。不勾：组长要合主干时转给你批，收尾时也不自动合）'),
 				h('label', { class: 'inline' }, approveFirst, '第一批活先给我看，我批准了才开工'),
 			),
 			h(
