@@ -60,7 +60,8 @@ test('面板服务：没有口令、外来 Host、外来 Origin 都被拒绝；�
 
 	const page = await request(port, '/');
 	assert.equal(page.status, 200);
-	assert.match(page.body, /secret-token/);
+	// 第 4 步（挑错 S9）改了期望：以前首页里直接写着口令（assert.match），现在首页绝不能带口令，改成一次性代码换 cookie
+	assert.doesNotMatch(page.body, /secret-token/);
 
 	assert.equal((await request(port, '/api/state')).status, 401);
 	assert.equal((await request(port, '/api/state', { headers: { ...auth, host: 'evil.example:80' } })).status, 403);

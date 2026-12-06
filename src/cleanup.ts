@@ -7,6 +7,7 @@ import type { Config } from './config.ts';
 import { workPaths } from './config.ts';
 import type { Store, Task } from './db.ts';
 import { git, removeWorktree } from './git.ts';
+import { unfinishedTeamIds } from './team/store.ts';
 
 const DAY = 86_400_000;
 // 合并、接受就算整个任务完成，马上整理；取消和驳回的可能还会重试，等几天没动静再整理
@@ -21,8 +22,10 @@ function sizeOf(p: string): number {
 	return fs.readdirSync(p).reduce((n, f) => n + sizeOf(path.join(p, f)), 0);
 }
 
-function due(t: Task, now: number): boolean {
+// liveTeams：还没结束的工作组。它们的活不整理（会删组员的会话目录和隔间）；组结束后的清理走面板按钮（第 4、5 步）
+function due(t: Task, now: number, liveTeams: Set<number>): boolean {
 	if (t.tidied) return false;
+	if (t.team_id && liveTeams.has(t.team_id)) return false;
 	if (DONE.includes(t.status)) return true;
 	// 大任务：子任务还在跑时不算结束
 	if (t.status === 'split') return false;
@@ -62,8 +65,9 @@ export async function tidyTask(cfg: Config, store: Store, t: Task): Promise<numb
 export async function tidyEnded(cfg: Config, store: Store, now = Date.now()): Promise<{ tasks: number; freed: number }> {
 	let tasks = 0;
 	let freed = 0;
+	const liveTeams = unfinishedTeamIds(store);
 	for (const t of store.listTasks(100_000, true)) {
-		if (!due(t, now)) continue;
+		if (!due(t, now, liveTeams)) continue;
 		try {
 			freed += await tidyTask(cfg, store, t);
 			tasks++;

@@ -10,6 +10,9 @@ export type RunOptions = {
 	shell?: boolean;
 	input?: string;
 	maxOutputChars?: number;
+	// 只留开头 maxOutputChars 个字、后面的丢掉（默认是“留头尾、中间省略”）。
+	// 组长看改动（diff）用：补丁中间缺一段、组长却以为是连续的，比“后面截掉了”更糟（第 4 步挑错）
+	keepHead?: boolean;
 };
 
 // 子进程输出可能很大（测试日志、构建输出），只保留头尾，避免调度器内存被撑爆
@@ -35,7 +38,10 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise
 		child.stdout.setEncoding('utf8');
 		child.stderr.setEncoding('utf8');
 		child.stdout.on('data', (d: string) => {
-			stdout = appendCapped(stdout, d, cap);
+			if (opts.keepHead) {
+				// 读满了也接着读（丢掉），不然子进程写不出去会卡住
+				if (stdout.length < cap) stdout += d.slice(0, cap - stdout.length);
+			} else stdout = appendCapped(stdout, d, cap);
 		});
 		child.stderr.on('data', (d: string) => {
 			stderr = appendCapped(stderr, d, cap);

@@ -1,4 +1,4 @@
-import type { AuditContext, AuditVerdict } from '../audit.ts';
+import type { AuditContext, AuditVerdict, LocalToolGrant } from '../audit.ts';
 
 export type Usage = { tokensIn: number; tokensOut: number; tokensCacheRead: number; tokensCacheWrite: number };
 
@@ -22,7 +22,22 @@ export type AgentRunInput = {
 	onAudit?: (v: AuditVerdict, tool: string) => void;
 	// 跑的过程中本轮到目前为止的累计用量（给面板实时显示，Claude 的是估算）；本轮最终用量仍以 result.usage 为准
 	onUsage?: (u: Usage) => void;
+	// 这个任务单独选的模型和思考强度；没写（null / 空）就用设置里这家的。判断难度、复核这类辅助运行不传
+	model?: string | null;
+	effort?: string | null;
+	// 第 5d 步（H.4）：联网查资料、本机工具两个开关（按这家的能力传；普通任务、辅助运行不传 = 关）
+	web?: boolean;
+	localTools?: LocalToolGrant[];
+	// 放这一轮 MCP 配置文件的目录（调度器的 secrets\mcp，敏感目录）；不给就不挂本机工具
+	mcpDir?: string;
 };
+
+// 把任务单独选的模型 / 强度并进这家代理的设置：任务写了的优先，没写的用设置里的。不改原来的设置对象。
+// 例外：任务单独选了模型、没选强度时，不沿用设置里的强度（设置里的强度是配设置里的模型的，换了模型不一定支持，
+// 例如设置是 Codex 大模型 + ultra、任务换成不支持 ultra 的小模型），交给代理用这个模型自己的默认强度
+export function withTaskModel<T extends { model?: string; effort?: string }>(cfg: T, input: { model?: string | null; effort?: string | null }): T {
+	return { ...cfg, model: input.model || cfg.model, effort: input.effort || (input.model ? undefined : cfg.effort) };
+}
 
 // completed：本轮正常结束（不代表任务做对了，那由验收决定）
 // error：模型或环境报错；killed：审计越界被杀；timeout / cancelled 字面意思

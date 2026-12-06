@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CLAUDE_API_WORKER, createClaudeApiAdapter } from './adapters/claude-api.ts';
 import { createClaudeAdapter } from './adapters/claude.ts';
-import { createCodexAdapter } from './adapters/codex.ts';
+import { codexImageRoot, createCodexAdapter } from './adapters/codex.ts';
 import { createDshAdapter, workerEnv, workerPatch } from './adapters/dsh.ts';
 import { createGeminiAdapter, geminiLoggedIn, isClaudeModel } from './adapters/gemini.ts';
 import { resolveClaude, resolveCodex, resolveGemini } from './adapters/resolve.ts';
@@ -74,6 +74,9 @@ export function buildAdapters(cfg: Config): { adapters: Record<string, Adapter>;
 		else {
 			adapters.codex = createCodexAdapter(codex, exe);
 			allowedRead.push(path.dirname(exe));
+			// 12-06：Codex 自带生图的图存在 <CODEX_HOME>\generated_images（在存凭据的 .codex 里面）。只放开这一个子文件夹，
+			// AI 才能把图复制进工作区；.codex 里别的（auth.json 等）照旧算敏感
+			allowedRead.push(codexImageRoot());
 		}
 	}
 	// Antigravity 的两家（gemini、agy-claude）都用 agy：不用把程序目录放进 allowedRead，它的命令只放行验收命令，

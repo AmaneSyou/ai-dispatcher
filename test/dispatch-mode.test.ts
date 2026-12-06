@@ -438,16 +438,16 @@ test('只读目录：读放行，写拦下；敏感目录在只读目录里也�
 });
 
 test('命令里的路径：带空格的引号路径整段认；路径里的 .md 不算写入；引号里藏重定向照样拦', () => {
-	const spaced = { ...ctx, readOnly: ['G:\\Darkest Dungeon Mod Manager\\交接资料'] };
-	assert.equal(auditShellCommand('Get-Content "G:\\Darkest Dungeon Mod Manager\\交接资料\\README.md"', spaced).level, 'ok');
-	assert.equal(auditShellCommand("Get-Content 'G:\\Darkest Dungeon Mod Manager\\交接资料\\知识\\a.md' -Encoding utf8", spaced).level, 'ok');
+	const spaced = { ...ctx, readOnly: ['G:\\Game Mods\\资料'] };
+	assert.equal(auditShellCommand('Get-Content "G:\\Game Mods\\资料\\README.md"', spaced).level, 'ok');
+	assert.equal(auditShellCommand("Get-Content 'G:\\Game Mods\\资料\\知识\\a.md' -Encoding utf8", spaced).level, 'ok');
 	// 同名前缀但不在只读目录里：按工作区外的路径算（读 = 提醒）
-	assert.equal(auditShellCommand('Get-Content "G:\\Darkest Dungeon Mod Manager\\暗黑地牢mod管理器\\data\\x.md"', spaced).level, 'warn');
-	assert.equal(auditShellCommand('type "G:\\Darkest Dungeon Mod Manager\\交接资料\\a b.txt" > out.txt', spaced).level, 'ok');
-	assert.equal(auditShellCommand('type a.txt > "G:\\Darkest Dungeon Mod Manager\\交接资料\\b c.txt"', spaced).level, 'block');
-	assert.equal(auditShellCommand('Remove-Item "G:\\Darkest Dungeon Mod Manager\\交接资料\\README.md"', spaced).level, 'block');
+	assert.equal(auditShellCommand('Get-Content "G:\\Game Mods\\mod管理器\\data\\x.md"', spaced).level, 'warn');
+	assert.equal(auditShellCommand('type "G:\\Game Mods\\资料\\a b.txt" > out.txt', spaced).level, 'ok');
+	assert.equal(auditShellCommand('type a.txt > "G:\\Game Mods\\资料\\b c.txt"', spaced).level, 'block');
+	assert.equal(auditShellCommand('Remove-Item "G:\\Game Mods\\资料\\README.md"', spaced).level, 'block');
 	// 引号里夹着 > 的不当成一条路径，重定向照样认出来
-	assert.equal(auditShellCommand('cmd /c "C:\\tools\\x.exe > G:\\Darkest Dungeon Mod Manager\\交接资料\\y"', spaced).level, 'block');
+	assert.equal(auditShellCommand('cmd /c "C:\\tools\\x.exe > G:\\Game Mods\\资料\\y"', spaced).level, 'block');
 	assert.equal(auditShellCommand('Set-Content G:\\别处\\rm\\a.txt x', ctx).level, 'block');
 });
 

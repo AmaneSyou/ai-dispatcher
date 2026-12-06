@@ -199,7 +199,7 @@ ${loop[0]}
 	$script:first = $false
 }`;
 	const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-tray-')), 't.ps1');
-	fs.writeFileSync(file, `﻿${script}`, 'utf8');
+	fs.writeFileSync(file, `\uFEFF${script}`, 'utf8');
 	const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
 	assert.equal(r.status, 0, r.stderr);
 	const notes = r.stdout.split(/\r?\n/).filter((l) => l.startsWith('NOTE:'));
@@ -208,4 +208,21 @@ ${loop[0]}
 		notes.map((l) => l.replace(/：.*/, '')),
 		['NOTE:Claude 恢复可用', 'NOTE:Claude 暂停派发'],
 	);
+});
+
+// 第 4 步：面板有“工作组”页（标签按钮、renderTeam 画页面）、帮助里有“工作组模式”一节、首页不再带口令
+test('面板静态检查（第 4 步）：工作组标签、renderTeam、帮助里的工作组模式一节', () => {
+	const ui = path.join(import.meta.dirname, '..', 'ui');
+	const index = fs.readFileSync(path.join(ui, 'index.html'), 'utf8');
+	const app = fs.readFileSync(path.join(ui, 'app.js'), 'utf8');
+	const help = fs.readFileSync(path.join(ui, 'help.html'), 'utf8');
+	assert.match(index, /data-tab="team"/, 'index.html 有工作组标签');
+	assert.match(index, /id="tab-team"/, 'index.html 有工作组页');
+	assert.match(index, /id="showTeamTasks"/, '主看板有“显示工作组的活”');
+	assert.doesNotMatch(index, /dispatcher-token/, '首页不再带口令（S9）');
+	assert.match(app, /function renderTeam\(/, 'app.js 有 renderTeam');
+	assert.match(app, /if \(tab === 'team'\) renderTeam\(\)/, '切到工作组页时画它');
+	assert.match(help, /id="h-team"/, 'help.html 有工作组模式一节');
+	assert.match(help, /<h2>工作组模式<\/h2>/);
+	assert.match(help, /版本号/);
 });

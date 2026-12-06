@@ -9,7 +9,9 @@ import {
 	classifyGeminiError,
 	createGeminiAdapter,
 	createGeminiParser,
+	agyMcpInventory,
 	geminiArgs,
+	geminiMcpRules,
 	geminiSettings,
 	isClaudeModel,
 } from '../src/adapters/gemini.ts';
@@ -146,7 +148,7 @@ test('Gemini：联网搜索、子代理、不认识的工具一出现就终止�
 	const stops = feed(p, [init(), tool(2, 'ACTIVE', 'search_web', { query: 'example domain iana' })]);
 	assert.equal(stops.at(-1), 'stop');
 	assert.match(p.result.violations[0].reason, /search_web.*联网/);
-	for (const name of ['read_url_content', 'browser_subagent', 'open_browser_url', 'invoke_subagent', 'send_message', 'schedule', 'generate_image', 'call_mcp_tool', 'run_workflow', 'swarm']) {
+	for (const name of ['read_url_content', 'browser_subagent', 'open_browser_url', 'invoke_subagent', 'send_message', 'schedule', 'call_mcp_tool', 'run_workflow', 'swarm']) {
 		assert.equal(auditGeminiTool(name, {}, audit).level, 'block', name);
 	}
 	const unknown = auditGeminiTool('some_new_tool', {}, audit);
@@ -194,14 +196,14 @@ test('Gemini：报错归类——后端 404、会话找不到、额度、未登�
 test('Gemini：权限设置——只放行验收命令（可加普通参数、不能拼命令）和只读 git；只读目录能读不能写；凭据目录拒读', () => {
 	const s = geminiSettings(['node --test', 'powershell -NoProfile -File G:\\x\\gate.ps1 unit', 'pnpm run lint && pnpm run typecheck'], {
 		...audit,
-		readOnly: ['G:\\Darkest Dungeon Mod Manager\\交接资料', 'G:\\bad(1)'],
+		readOnly: ['G:\\Game Mods\\资料', 'G:\\bad(1)'],
 	});
 	const allow = s.permissions.allow;
 	assert.ok(allow.includes('command(node --test)'));
 	assert.ok(allow.includes('command(pnpm run lint && pnpm run typecheck)'), '带 && 的自查命令原样放行');
-	assert.ok(allow.includes('read_file(G:/Darkest Dungeon Mod Manager/交接资料)'), '规则路径写成带盘符的正斜杠（实测这样才匹配）');
+	assert.ok(allow.includes('read_file(G:/Game Mods/资料)'), '规则路径写成带盘符的正斜杠（实测这样才匹配）');
 	assert.ok(!allow.some((x) => x.includes('bad(1)')), '带括号的路径会弄坏规则，跳过');
-	assert.ok(s.permissions.deny.includes('write_file(G:/Darkest Dungeon Mod Manager/交接资料)'));
+	assert.ok(s.permissions.deny.includes('write_file(G:/Game Mods/资料)'));
 	assert.ok(s.permissions.deny.includes('read_file(C:/Users/user/.gemini)'));
 	assert.ok(s.permissions.deny.includes('read_url(*)') && s.permissions.deny.includes('mcp(*)'));
 	assert.ok(!allow.some((x) => /^command\(\*\)|^command\(regex:\.\*/.test(x)), '绝不放行全部命令');
@@ -463,4 +465,105 @@ test('Claude（Antigravity）在调度里的位置：复核、判断难度换人
 	const c = mk('agy-claude');
 	new Runner({ cfg, store, adapters, log: () => {}, quotaBlock: (x) => (x === 'agy-claude' ? '额度保护' : null) }).takeovers();
 	assert.equal(store.getTask(c)!.agent, 'claude');
+});
+
+// ---------- 第 5d 步（12-05 用户定“按建议改”）：Gemini 的本机工具 ----------
+
+// 假的“家”目录：~\.gemini\config\mcp_config.json（带 BOM，和用户机器上一样）+ agy 缓存的工具清单
+function fakeAgyHome(servers: Record<string, string[] | null>): string {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-agyhome-'));
+	fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+	fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), `\ufeff${JSON.stringify({ mcpServers: Object.fromEntries(Object.keys(servers).map((k) => [k, { command: 'x' }])) })}`);
+	for (const [name, tools] of Object.entries(servers)) {
+		if (!tools) continue;
+		const d = path.join(home, '.gemini', 'antigravity-cli', 'mcp', name);
+		fs.mkdirSync(d, { recursive: true });
+		for (const t of tools) fs.writeFileSync(path.join(d, `${t}.json`), '{}');
+		fs.writeFileSync(path.join(d, 'README.txt'), '不是工具');
+	}
+	return home;
+}
+
+test('Gemini 本机工具：读用户全局 MCP 配置（带 BOM）和缓存的工具清单；没有配置 / 坏文件返回 null', () => {
+	const home = fakeAgyHome({ rea: ['analyze_function', 'list_strings', 'open_binary'], comfyui: null });
+	assert.deepEqual(agyMcpInventory(home), { servers: [{ name: 'rea', tools: ['analyze_function', 'list_strings', 'open_binary'] }, { name: 'comfyui', tools: [] }] });
+	assert.equal(agyMcpInventory(path.join(home, 'nope')), null);
+	fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), '{坏');
+	assert.equal(agyMcpInventory(home), null);
+});
+
+test('Gemini 本机工具规则：没授权 / 读不到配置全拒 mcp(*)；授权的只放白名单、拒其余缓存工具；没授权的服务整个拒；配置里没有的记 missing', () => {
+	const inv = { servers: [{ name: 'rea', tools: ['analyze_function', 'list_strings', 'open_binary'] }, { name: 'comfyui', tools: ['generate_image', 'runpod'] }, { name: 'firecrawl', tools: [] }] };
+	const rea = { name: 'rea', command: 'x', allow: ['analyze_function', 'list_strings'] };
+	assert.deepEqual(geminiMcpRules([], inv), { allow: [], deny: ['mcp(*)'], missing: [] });
+	assert.deepEqual(geminiMcpRules([{ ...rea, allow: [] }], inv).deny, ['mcp(*)'], '白名单为空的不算授权');
+	assert.deepEqual(geminiMcpRules([rea], null), { allow: [], deny: ['mcp(*)'], missing: ['rea'] }, '读不到配置：全拒，记下用不了');
+	const r = geminiMcpRules([rea], inv);
+	assert.deepEqual(r.allow, ['mcp(rea/analyze_function)', 'mcp(rea/list_strings)']);
+	assert.deepEqual(r.deny, ['mcp(rea/open_binary)', 'mcp(comfyui/*)', 'mcp(firecrawl/*)']);
+	assert.deepEqual(r.missing, []);
+	// ComfyUI 的白名单按“工具:action”写，规则只认工具名
+	const c = geminiMcpRules([{ name: 'comfyui', command: 'x', allow: ['generate_image:generate|status'] }, { name: 'seedream', command: 'x', allow: ['gen'] }], inv);
+	assert.deepEqual(c.allow, ['mcp(comfyui/generate_image)']);
+	assert.ok(c.deny.includes('mcp(comfyui/runpod)') && c.deny.includes('mcp(rea/*)'));
+	assert.deepEqual(c.missing, ['seedream'], '用户全局配置里没有的服务这一轮用不了');
+	assert.deepEqual(geminiMcpRules([{ name: 'seedream', command: 'x', allow: ['gen'] }], inv), { allow: [], deny: ['mcp(*)'], missing: ['seedream'] });
+	// 名字带括号 / 空格的不写进规则（会让规则解析出错）
+	assert.deepEqual(geminiMcpRules([{ name: 'rea', command: 'x', allow: ['a(b)', 'list_strings'] }], inv).allow, ['mcp(rea/list_strings)']);
+	// 写进设置：deny 里接着联网那几条
+	const st = geminiSettings([], audit, { mcp: r });
+	assert.ok(st.permissions.allow.includes('mcp(rea/list_strings)'));
+	assert.deepEqual(st.permissions.deny.slice(0, 5), ['read_url(*)', 'execute_url(*)', 'mcp(rea/open_binary)', 'mcp(comfyui/*)', 'mcp(firecrawl/*)']);
+	assert.ok(!st.permissions.deny.includes('mcp(*)'));
+	assert.ok(geminiSettings([], audit).permissions.deny.includes('mcp(*)'), '不给 MCP 规则时照旧全拒');
+});
+
+test('Gemini 本机工具审计：call_mcp_tool 按 mcp__服务__工具 走白名单；没开 / 白名单外 / 认不出服务名的都停下', () => {
+	const on: AuditContext = { ...audit, localTools: [{ name: 'rea', command: 'x', allow: ['list_strings'] }] };
+	assert.equal(auditGeminiTool('call_mcp_tool', { ServerName: 'rea', ToolName: 'list_strings', Arguments: { path: 'a' } }, on).level, 'ok');
+	const out = auditGeminiTool('call_mcp_tool', { ServerName: 'rea', ToolName: 'open_binary', Arguments: {} }, on);
+	assert.equal(out.level, 'block');
+	assert.equal(out.rule, 'mcp_tool');
+	assert.equal(auditGeminiTool('call_mcp_tool', { ServerName: 'rea', ToolName: 'list_strings' }, audit).rule, 'mcp_tool', '没开本机工具');
+	assert.equal(auditGeminiTool('call_mcp_tool', { ServerName: 'comfyui', ToolName: 'list_strings' }, on).rule, 'mcp_tool', '别的服务的同名工具不算');
+	assert.equal(auditGeminiTool('call_mcp_tool', {}, on).level, 'block', '看不出服务名照旧当不认识的工具停下');
+	// 解析器里一出现就停（白名单里的不停）
+	const p = createGeminiParser(null, on);
+	assert.notEqual(feed(p, [init(), tool(2, 'ACTIVE', 'call_mcp_tool', { ServerName: 'rea', ToolName: 'list_strings', Arguments: {} })]).at(-1), 'stop');
+	assert.equal(feed(p, [tool(3, 'ACTIVE', 'call_mcp_tool', { ServerName: 'rea', ToolName: 'open_binary', Arguments: {} })]).at(-1), 'stop');
+});
+
+test('Gemini 适配器：授权了本机工具时按用户全局配置写这一轮的权限规则，全局配置里没有的记进日志', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-gemini-mcp-'));
+	const wt = path.join(dir, 'wt');
+	fs.mkdirSync(wt);
+	const home = fakeAgyHome({ rea: ['list_strings', 'open_binary'], comfyui: ['generate_image'] });
+	const script = path.join(dir, 'fake-agy.mjs');
+	fs.writeFileSync(
+		script,
+		`import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(path.join(dir, 'settings.txt'))}, fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8'));
+process.stdin.resume();
+process.stdin.on('end', () => {
+	console.log(JSON.stringify({ event: 'init', conversation_id: 'c1', init: { permission_mode: 'request-review' } }));
+	console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS', response: '好', usage: { input_tokens: 1, output_tokens: 1, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 2 } } }));
+});
+`,
+	);
+	const adapter = createGeminiAdapter({ enabled: true, concurrency: 1, maxAttempts: 1, timeoutMinutes: 1 }, process.execPath, { prefixArgs: [script], mcpHome: home });
+	const grants = [{ name: 'rea', command: 'x', allow: ['list_strings'] }, { name: 'nothere', command: 'x', allow: ['y'] }];
+	const base = { taskId: 1, worktree: wt, prompt: '做', sessionId: null, home: dir, timeoutMs: 60_000, audit: { ...audit, worktree: wt }, allowCommands: [], signal: new AbortController().signal };
+	const logFile = path.join(dir, 'a.ndjson');
+	assert.equal((await adapter.run({ ...base, logFile, localTools: grants })).outcome, 'completed');
+	const st = JSON.parse(fs.readFileSync(path.join(dir, 'settings.txt'), 'utf8'));
+	assert.ok(st.permissions.allow.includes('mcp(rea/list_strings)'));
+	assert.ok(st.permissions.deny.includes('mcp(rea/open_binary)') && st.permissions.deny.includes('mcp(comfyui/*)'));
+	assert.ok(!st.permissions.deny.includes('mcp(*)'));
+	assert.match(fs.readFileSync(logFile, 'utf8'), /"mcpMissing":\["nothere"\]/);
+	// 没授权：照旧全拒，日志里不写 mcpMissing
+	const log2 = path.join(dir, 'b.ndjson');
+	await adapter.run({ ...base, logFile: log2 });
+	assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'settings.txt'), 'utf8')).permissions.deny.includes('mcp(*)'));
+	assert.doesNotMatch(fs.readFileSync(log2, 'utf8'), /mcpMissing/);
 });

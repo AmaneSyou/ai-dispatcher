@@ -1,6 +1,21 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { killTree } from '../util.ts';
+
+// 按工作目录登记“这个目录里起了 AI 进程就告诉我进程号”（工作组用：调度器崩溃重启时判断上一轮的 AI 还在不在）。
+// 放在这里而不是各家代理里：各家都经过 runJsonl 起进程，不用每家改一遍
+const spawnWatchers = new Map<string, (pid: number) => void>();
+const cwdKey = (cwd: string) => path.resolve(cwd).toLowerCase();
+
+// 返回取消登记的函数
+export function watchSpawns(cwd: string, fn: (pid: number) => void): () => void {
+	const k = cwdKey(cwd);
+	spawnWatchers.set(k, fn);
+	return () => {
+		if (spawnWatchers.get(k) === fn) spawnWatchers.delete(k);
+	};
+}
 
 export type StopReason = 'killed' | 'timeout' | 'cancelled';
 
@@ -37,6 +52,14 @@ export function runJsonl(input: JsonlRunInput): Promise<JsonlRunOutput> {
 			log.end();
 			resolve({ exitCode: null, stopReason: null, spawnError: String(e), stderrTail: '' });
 			return;
+		}
+
+		if (child.pid) {
+			try {
+				spawnWatchers.get(cwdKey(input.cwd))?.(child.pid);
+			} catch {
+				// 记不下进程号不影响这一轮
+			}
 		}
 
 		let settled = false;

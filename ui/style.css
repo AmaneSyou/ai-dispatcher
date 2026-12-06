@@ -253,3 +253,89 @@ dialog::backdrop { background: rgba(10, 14, 22, 0.45); }
 .kid { padding: 6px 10px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .kid:last-child { border-bottom: 0; }
 .kid:hover { background: var(--panel-2); }
+
+/* 工作组（第 4 步）：顶部、置顶红框卡片、三栏（组聊 / 任务池 / 组员和版本），窄屏上下堆 */
+.pill.warn { color: var(--warn); background: var(--warn-soft); border-color: transparent; cursor: pointer; }
+.teamstrip { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.teamcards { display: flex; gap: 10px; flex-wrap: wrap; }
+.teamcard { display: flex; flex-direction: column; gap: 2px; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; cursor: pointer; color: var(--text); font: inherit; box-shadow: var(--shadow); }
+.teamcard.need { border-color: var(--bad); }
+.teamcard .sub, .seat .sub, .release .sub, .req .sub { color: var(--muted); font-size: 12px; }
+.teamtoggle { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+.teamtop { margin-bottom: 12px; }
+.tmpick { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.tmpick select { width: auto; max-width: min(520px, 100%); }
+.tmpick label.inline { min-width: 0; max-width: 100%; }
+.tmhead { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 16px; }
+.tmmeta { color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+.tmsummary pre, .tmalerts pre, .tmrawbox, .release pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin: 6px 0; max-height: 320px; overflow: auto; }
+.tmalerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.alertcard { border: 2px solid var(--bad); background: var(--bad-soft); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; word-break: break-word; }
+.alertcard.notice { border-color: var(--warn); background: var(--warn-soft); }
+.alertcard .ah { font-weight: 600; }
+.alertcard textarea { width: 100%; }
+.alertcard .cmdline code { display: block; white-space: pre-wrap; word-break: break-all; background: var(--panel); padding: 4px 6px; border-radius: 4px; }
+.teamgrid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.1fr) minmax(260px, 0.8fr); gap: 12px; align-items: start; }
+@media (max-width: 1200px) { .teamgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .tmright { grid-column: 1 / -1; } }
+@media (max-width: 760px) { .teamgrid { grid-template-columns: 1fr; } }
+.teamgrid h3 { margin: 0 0 8px; font-size: 14px; }
+.tmfilters { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+.tmtl { max-height: 62vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 4px 0; }
+.tmmsg { padding: 4px 8px; font-size: 13px; line-height: 1.5; word-break: break-word; border-bottom: 1px solid var(--line); }
+.tmmsg:last-child { border-bottom: 0; }
+.tmmsg.you { background: var(--accent-soft); }
+.tmmsg.err .tmtext { color: var(--bad); }
+.tmtime { color: var(--muted); font-size: 11px; margin-right: 6px; font-variant-numeric: tabular-nums; }
+.tmraw { margin-left: 6px; font-size: 12px; }
+.tmfold { padding: 2px 8px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.tmfold summary { cursor: pointer; }
+.tmsay { margin-top: 10px; }
+.tmsay textarea { width: 100%; }
+.tmsay select { width: auto; }
+.tmpool { display: flex; flex-direction: column; gap: 8px; }
+.tmcol { border: 1px solid var(--line); border-radius: 8px; }
+.tmcol h4 { display: flex; justify-content: space-between; margin: 0; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.tmcol.col-stuck { border-color: var(--warn); }
+.tmcol .empty { color: var(--muted); padding: 8px 10px; font-size: 12px; }
+.cardact { display: flex; gap: 6px; margin-top: 6px; }
+.tmsec { margin-bottom: 14px; }
+.tmsec h4 { font-size: 12px; margin: 8px 0 4px; color: var(--muted); }
+.seat { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; margin-bottom: 6px; font-size: 13px; word-break: break-word; }
+.seat.quiet { border-color: var(--bad); }
+.seathead { display: flex; gap: 6px; align-items: center; }
+.sdot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+.sdot.green { background: var(--ok); }
+.sdot.yellow { background: #eab308; }
+.sdot.gray { background: var(--muted); opacity: 0.6; }
+.sdot.red { background: var(--bad); }
+.issue, .req { font-size: 13px; padding: 3px 0; border-bottom: 1px solid var(--line); word-break: break-word; }
+.tmclaims { font-size: 12px; width: 100%; }
+.tmclaims td { padding: 2px 4px; border-bottom: 1px solid var(--line); word-break: break-all; }
+.release { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; margin: 6px 0; font-size: 13px; word-break: break-word; }
+.release.st-failed, .release.st-rolled_back { opacity: 0.75; }
+.release code, .tmclaims code { font-size: 11px; margin-right: 4px; }
+.teamnew { max-width: 900px; margin-bottom: 12px; }
+.seatpick { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.seatpick select, .seatpick input { width: auto; }
+.seatlist { margin: 6px 0; }
+/* 第 5 步：工作组预算条 */
+.tmbudget { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0; }
+.tmbudget .bbar { width: 160px; height: 8px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; }
+.tmbudget .bbar span { display: block; height: 100%; background: var(--ok, #3a3); }
+.tmbudget .bbar.warn span { background: var(--warn); }
+.tmbudget .bbar.bad span { background: var(--bad); }
+
+/* 第 5d 步：审计分级（等放行红框、越界提醒黄框、越界记录页签） */
+.tag.red { color: var(--bad); background: var(--bad-soft); border-color: var(--bad); }
+.tag.yellow { color: var(--warn); background: var(--warn-soft); border-color: var(--warn); }
+.auditbox { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.auditcard .quote, .auditrow .quote { border-left: 3px solid var(--line); padding-left: 8px; color: var(--muted); white-space: pre-wrap; }
+.auditcmd { max-height: 320px; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin: 2px 0; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+.auditcmd .lno { color: var(--muted); user-select: none; }
+.auditcmd mark { background: #fde68a; color: #111; border-radius: 2px; }
+.aref { color: var(--muted); font-size: 11px; text-align: right; }
+.auditnotes { border: 2px solid var(--warn); background: var(--warn-soft); border-radius: 10px; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
+.auditnotes .ah, .auditgroup .ah { font-weight: 600; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.auditrow { border-top: 1px solid var(--line); padding: 4px 0; word-break: break-word; }
+.auditrow .arhead .aref { float: right; }
+.auditgroup { margin-bottom: 8px; }

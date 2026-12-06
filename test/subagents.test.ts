@@ -120,6 +120,28 @@ test('Claude：允许子代理才放行 Agent 工具；同时运行超过上限�
 	assert.equal(q.onEvent({ type: 'system', subtype: 'task_started', task_id: 'x' }), 'stop');
 });
 
+test('Claude：耗时长的命令发的 task_started（local_bash）不算子代理；子代理类型照旧终止', async () => {
+	const { createClaudeParser } = await import('../src/adapters/claude.ts');
+	const audit = { worktree: 'G:/wt', sensitive: [], allowedRead: [] };
+	// 事件格式取自 2026-12-04 实测（Claude Code 跑一条要等 30 秒的命令）
+	const bash = { type: 'system', subtype: 'task_started', task_id: 'bgogd3ibj', description: '等组长回复', is_backgrounded: false, task_type: 'local_bash' };
+	const p = createClaudeParser('s', audit, undefined, 0);
+	assert.equal(p.onEvent(bash), undefined, '不允许子代理时，长命令也不能被当成子代理杀掉');
+	assert.equal(p.onEvent({ type: 'system', subtype: 'task_notification', task_id: 'bgogd3ibj', status: 'completed' }), undefined);
+	assert.equal(p.result.violations.length, 0);
+	for (const t of ['local_agent', 'in_process_teammate', 'local_workflow', 'remote_agent', 'local_bash_but_not_really']) {
+		const q = createClaudeParser('s', audit, undefined, 0);
+		assert.equal(q.onEvent({ type: 'system', subtype: 'task_started', task_id: 'a', task_type: t }), 'stop', `${t} 要算子代理`);
+	}
+	// 允许 1 个子代理时：长命令不占名额，也不进子代理清单
+	const r = createClaudeParser('s', audit, undefined, 1);
+	assert.equal(r.onEvent(bash), undefined);
+	assert.equal(r.onEvent({ type: 'system', subtype: 'task_started', task_id: 'a1', task_type: 'local_agent', description: '读 a.txt' }), undefined);
+	assert.equal(r.onEvent({ ...bash, task_id: 'b2' }), undefined);
+	assert.equal(r.result.subagents?.count, 1);
+	assert.equal(r.onEvent({ type: 'system', subtype: 'task_started', task_id: 'a2', task_type: 'local_agent' }), 'stop', '第二个子代理超过上限');
+});
+
 test('Codex：允许子代理才去掉关闭参数；解析子代理的 rollout（实测格式）', async () => {
 	const { codexArgs } = await import('../src/adapters/codex.ts');
 	const { parseCodexRolloutText } = await import('../src/adapters/subagents.ts');

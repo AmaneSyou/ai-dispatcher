@@ -5,25 +5,33 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ClaudeApiConfig } from '../config.ts';
+import { grantToolNames } from '../audit.ts';
 import { CODE_ROOT, DEFAULT_CLAUDE_API_USD_PER_RUN } from '../config.ts';
-import { allowedToolPatterns, CLAUDE_TOOLS, createClaudeParser } from './claude.ts';
+import { allowedToolPatterns, CLAUDE_TOOLS, createClaudeParser, mcpServersOf } from './claude.ts';
 import { workerEnv } from './dsh.ts';
 import { runJsonl } from './jsonl.ts';
 import type { Adapter, AgentRunInput, AgentRunResult } from './types.ts';
 
 export const CLAUDE_API_WORKER = path.join(CODE_ROOT, 'scripts', 'claude_api_worker.py');
 
-// 交给 worker 的一轮任务。不给子代理（Agent 工具），工具和放行的命令与 claude 适配器一致
-export function claudeApiJob(cfg: ClaudeApiConfig, input: Pick<AgentRunInput, 'prompt' | 'worktree' | 'allowCommands'>, sessionId: string, resume: boolean) {
+// 交给 worker 的一轮任务。不给子代理（Agent 工具），工具和放行的命令与 claude 适配器一致。
+// 模型 / 强度：任务单独选了就用任务的，没选用设置里的
+// 第 5d 步（H.1）：联网查资料 → tools / allowedTools 加 WebSearch、WebFetch；本机工具 → mcpServers 只含授权的服务，
+// allowedTools 只加白名单里的 mcp__<服务>__<工具>（都未实测）
+export function claudeApiJob(cfg: ClaudeApiConfig, input: Pick<AgentRunInput, 'prompt' | 'worktree' | 'allowCommands' | 'model' | 'effort' | 'web' | 'localTools'>, sessionId: string, resume: boolean) {
+	const web = input.web ? ['WebSearch', 'WebFetch'] : [];
+	const grants = (input.localTools ?? []).filter((g) => g.allow.length);
 	return {
 		prompt: input.prompt,
 		cwd: input.worktree,
 		sessionId,
 		resume,
-		model: cfg.model ?? null,
-		effort: cfg.effort ?? null,
-		tools: CLAUDE_TOOLS.split(','),
-		allowedTools: allowedToolPatterns(input.allowCommands),
+		model: input.model || (cfg.model ?? null),
+		// 和其他几家一样（见 types.ts 的 withTaskModel）：任务单独选了模型、没选强度时，不沿用设置里的强度
+		effort: input.effort || (input.model ? null : (cfg.effort ?? null)),
+		tools: [...CLAUDE_TOOLS.split(','), ...web],
+		allowedTools: [...allowedToolPatterns(input.allowCommands), ...web, ...grants.flatMap((g) => grantToolNames(g).map((t) => `mcp__${g.name}__${t}`))],
+		...(grants.length ? { mcpServers: mcpServersOf(grants) } : {}),
 		maxBudgetUsd: cfg.maxUsdPerRun ?? DEFAULT_CLAUDE_API_USD_PER_RUN,
 	};
 }

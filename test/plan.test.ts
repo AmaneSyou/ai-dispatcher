@@ -37,6 +37,14 @@ test('检查方案：依赖只能指向前面的项；代理要可用；标题�
 	bad(Array.from({ length: 13 }, (_, i) => ({ title: `t${i}`, spec: 's' })), /最多 12 项/);
 });
 
+test('检查方案：每项可以单独写模型 / 思考强度（写了才有这两个字段），写错报第几项', () => {
+	const p = normalizePlan({ items: [{ title: 'a', spec: 'x', agent: 'dsh', model: ' deepseek-pro ', effort: null }, { title: 'b', spec: 'y', model: '', effort: '' }] }, ['dsh']);
+	assert.deepEqual(p.items[0], { title: 'a', spec: 'x', allow: [], agent: 'dsh', depends_on: [], model: 'deepseek-pro' });
+	assert.ok(!('model' in p.items[1]) && !('effort' in p.items[1]));
+	assert.throws(() => normalizePlan({ items: [{ title: 'a', spec: 'x', agent: 'dsh', effort: 'high' }] }, ['dsh']), /第 1 项：dsh 没有思考强度/);
+	assert.throws(() => normalizePlan({ items: [{ title: 'a', spec: 'x', model: 'x y' }] }, ['dsh']), /第 1 项的模型名/);
+});
+
 async function setup() {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-plan-'));
 	const repo = path.join(root, 'repo');

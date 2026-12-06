@@ -18,7 +18,9 @@ export type TaskStatus =
 	// 拆分任务：已批准、子任务在进行
 	| 'split'
 	// 验收通过，等另一个 AI 复核（排队或进行中）
-	| 'reviewing';
+	| 'reviewing'
+	// 工作组：在任务池里排队（还没发给组员）
+	| 'pooled';
 
 // 某家代理在这个任务里最多能派几个子代理；没设置就是 0（不允许）
 export function subagentLimit(task: Pick<Task, 'subagent_limits'>, agent: string): number {
@@ -88,6 +90,32 @@ export type Task = {
 	no_review: number;
 	// 这个任务没过时依次交给谁（不含起始的代理）；null = 按设置里的升级顺序，[] = 谁也不交、停下交给你
 	escalate: string[] | null;
+	// 这个任务单独选的模型和思考强度；null = 用设置里这家的。换代理时清空（模型名跟着代理走）
+	model: string | null;
+	effort: string | null;
+	// 工作组：属于哪个组（null = 普通任务）、给哪个座位（team_members.id）
+	team_id: number | null;
+	member_id: number | null;
+	// 工作组：因调度器重启被打断了几次（≤2 次自动接着做）
+	interrupt_count: number;
+	// 工作组：你批准过的受保护文件例外（glob 列表），验收时从受保护规则里扣掉（第 2b 步用）
+	exempt: string[];
+	// 工作组：任务池里的先后（越小越先，组长 add --first 时是 10）；谁提的这件活（leader / user / member:<座位> / dispatcher）
+	pool_order: number;
+	origin: string | null;
+	// 工作组（第 3a 步）：组长拆活时写的“为什么要做这件”，接活时写进提示词
+	why: string | null;
+	// 工作组（第 3a 步）：1 = 由任务池派出的活（通过后合进工作组分支、座位接着做下一件）。和 auto_merge（合进项目主干）是两回事
+	team_item: number;
+	// 工作组（第 3a 步挑错后）：“谁有空谁做”的活派到座位时，派之前的代理 / 模型 / 强度（JSON）。隔间准备失败放回任务池时按它还原，别的座位还能接
+	pool_orig: string | null;
+	// 工作组（第 3b 步）：组长 stop 带的新说明（在跑的这一轮停下后按它返工）；面板在别的进程里叫停时只写它，由调度器发现后去停
+	stop_note: string | null;
+	// 工作组（第 3b 步）：1 = 做到一半额度用完停下，等组长改派（不自动回原座位；半成品在这件活的分支上）
+	needs_reassign: number;
+	// 第 5d 步：普通任务的“联网查资料 / 本机工具”两个开关（0 / 1；工作组的活看组的开关）
+	net_read: number;
+	local_tools: number;
 	last_report: string | null;
 	reason: string | null;
 	created_at: string;
@@ -178,6 +206,209 @@ create index if not exists idx_tasks_status on tasks(status, agent, id);
 create index if not exists idx_attempts_agent_time on attempts(agent, started_at);
 `;
 
+// 工作组的表（架构第 5.2 节；team_releases 是第 3b 步加的）。
+// 在补完 tasks 的新列之后执行：最后那个索引要用到 tasks.team_id
+const TEAM_SCHEMA = `
+create table if not exists teams (
+	id integer primary key autoincrement,
+	project text not null,
+	title text not null,
+	goal text not null,
+	-- forming 组长在写第一批 / running 干活中 / paused / budget / needs_you / wrapping / done / cancelled
+	status text not null,
+	reason text,
+	dir text not null,
+	team_branch text not null,
+	start_sha text not null,
+	leader_task_id integer,
+	review integer not null default 1,
+	auto_merge_main integer not null default 1,
+	approve_first integer not null default 0,
+	budget_usd real,
+	budget_tokens integer,
+	budget_warned integer not null default 0,
+	max_items integer not null default 40,
+	max_streak integer not null default 15,
+	max_members integer not null default 4,
+	-- 翻译 events 表的游标；组聊记录.md 已追加到哪条消息
+	event_cursor integer not null default 0,
+	chat_cursor integer not null default 0,
+	-- 中转最后一次心跳的时间：调度器崩溃后重启时，用它算“上一轮最晚在什么时候结束”（收件窗口不因停机变长）
+	beat_at text,
+	handoff_path text,
+	-- 第 5 步：预算挡住的程度（0 没挡 / 1 到了 100% 不派新活 / 2 到了 120% 全部叫停）；收尾时“组员都做完了”是什么时候（等组长写交接从这一刻算）
+	budget_hold integer not null default 0,
+	handoff_at text,
+	created_at text not null,
+	updated_at text not null,
+	finished_at text
+);
+create table if not exists team_members (
+	id integer primary key autoincrement,
+	team_id integer not null,
+	-- 0 = 组长，1、2… = 组员座位号
+	idx integer not null,
+	role text not null,
+	agent text not null,
+	model text,
+	effort text,
+	dir text not null,
+	session_id text,
+	dsh_home text not null,
+	-- idle / working / asking / waiting_perm / blocked / quota / stopped / handoff
+	state text not null default 'idle',
+	current_task_id integer,
+	streak integer not null default 0,
+	done_count integer not null default 0,
+	last_base_sha text,
+	read_roots text not null default '[]',
+	last_progress text,
+	last_progress_at text,
+	-- 收件窗口：这一轮开始 / 结束的时间
+	run_started_at text,
+	run_ended_at text,
+	-- 这一轮 AI 进程的进程号（结束后清空）：调度器崩溃重启时，上一轮的 AI 还活着就不自动接着做
+	agent_pid integer,
+	inbox_seq integer not null default 0,
+	idle_notified integer not null default 0,
+	unique (team_id, idx)
+);
+create table if not exists team_messages (
+	id integer primary key autoincrement,
+	team_id integer not null,
+	-- hive.mjs 生成（= 发件文件名），防重复入库
+	client_id text,
+	src text not null,
+	dst text not null,
+	kind text not null,
+	task_id integer,
+	ref_id integer,
+	state text,
+	level integer,
+	data text,
+	plain text not null,
+	body text,
+	event_id integer,
+	wake_id integer,
+	skip_count integer not null default 0,
+	-- 给发件人的回执 / 回复（JSON），写进它的 inbox/re-<client_id>.json；reply_written = 已经写过文件
+	reply text,
+	reply_written integer not null default 0,
+	created_at text not null,
+	done_at text
+);
+create unique index if not exists ux_tm_client on team_messages(team_id, src, client_id) where client_id is not null;
+create index if not exists ix_tm on team_messages(team_id, id);
+create table if not exists team_claims (
+	id integer primary key autoincrement,
+	team_id integer not null,
+	member_id integer not null,
+	task_id integer,
+	path_norm text not null,
+	path_show text not null,
+	by_ruling integer not null default 0,
+	created_at text not null,
+	released_at text,
+	release_why text
+);
+create unique index if not exists ux_claim_live on team_claims(team_id, path_norm) where released_at is null;
+create table if not exists team_issues (
+	id integer primary key autoincrement,
+	team_id integer not null,
+	task_id integer,
+	member_id integer,
+	kind text not null,
+	title text not null,
+	owner text not null,
+	state text not null default 'open',
+	-- 自动关闭时用来对上号，例如 claim:src/config.ts
+	ref text,
+	opened_msg integer,
+	resolved_msg integer,
+	opened_at text not null,
+	resolved_at text
+);
+-- 叫醒组长的记录（第 2b 步）：每次组长跑一轮就是一行。first = 第一轮（拆第一批活）；
+-- urgent = 这次有急事（用来判断组长是不是连续几轮什么都没处理）；actions = 这一轮组长发了几条有效命令
+create table if not exists team_wakes (
+	id integer primary key autoincrement,
+	team_id integer not null,
+	task_id integer not null,
+	cutoff_msg_id integer not null,
+	reason text not null,
+	first integer not null default 0,
+	urgent integer not null default 0,
+	started_at text not null,
+	ended_at text,
+	-- ok（正常处理完）/ failed（组长停下）/ interrupted（被打断，事放回待办）/ cancelled（你取消了组长）
+	outcome text,
+	actions integer not null default 0
+);
+create index if not exists ix_tw on team_wakes(team_id, id);
+-- 合进项目主干的每一版（第 3b 步，架构第 15.2、15.3、20 节）。state：
+-- preparing 开始了（可能已打 before 标签）/ zipped 合好、复检过、备份打包好了（主干还没动）/ advanced 主干已移动（after 标签可能还没打）/
+-- done 完成 / failed 没生效 / rolling_back 正在退回 / rolled_back 已退回
+create table if not exists team_releases (
+	id integer primary key autoincrement,
+	team_id integer not null,
+	n integer not null,
+	state text not null,
+	-- 合的是工作组分支哪个提交；合之前主干在哪；合好（还没移动主干时）的提交
+	team_sha text not null,
+	before_sha text not null,
+	merge_sha text,
+	zip_path text,
+	zip_sha256 text,
+	-- 退回：开始退回时主干在哪、退回用的反向提交
+	rollback_from text,
+	revert_sha text,
+	-- leader / user
+	requested_by text not null,
+	note text,
+	-- 这一版包含的活（任务号 JSON 数组）
+	tasks text not null default '[]',
+	-- 已退回的这一版，后来被第几版合主干时“撤销那次退回”带回来了（null = 还没有；连着退回几版后再合，要把每一版都撤销回来）
+	reapplied_by integer,
+	error text,
+	created_at text not null,
+	updated_at text not null,
+	unique (team_id, n)
+);
+create index if not exists idx_tasks_team on tasks(team_id, status);
+-- 第 5d 步：审计记录（设计 B 节）。面板 / 命令里写成 A<编号>。
+-- state：note 的 new → ok / bad / unreviewed / seen；stop 的 done；hold 的 pending → waiting → approved / denied / closed
+create table if not exists audit_records (
+	id integer primary key autoincrement,
+	task_id integer not null, attempt_id integer,
+	team_id integer, member_id integer,
+	role text not null,
+	agent text not null, tool text not null,
+	rule text not null, tier text not null, level text not null,
+	hits text not null default '[]',
+	reason text not null,
+	plain text not null,
+	snippet text not null,
+	full_text text not null,
+	full_len integer not null, full_lines integer not null,
+	approvable integer not null default 1,
+	match_key text,
+	action text not null,
+	wait_for text,
+	state text not null,
+	repeat integer not null default 1,
+	checked text,
+	review_by text, review_note text, reviewed_at text,
+	release_note text, delivered_at text,
+	valid_attempt integer, consumed_at text,
+	notified_at text, notify_count integer not null default 0,
+	msg_id integer,
+	created_at text not null, updated_at text not null
+);
+create index if not exists ix_audit_task on audit_records(task_id, id);
+create index if not exists ix_audit_team on audit_records(team_id, state);
+create index if not exists ix_audit_state on audit_records(state);
+`;
+
 type Row = Record<string, unknown>;
 
 function toTask(r: Row): Task {
@@ -190,6 +421,19 @@ function toTask(r: Row): Task {
 		child_subagent_limits: JSON.parse(String(r.child_subagent_limits ?? '{}')),
 		escalate: r.escalate == null ? null : JSON.parse(String(r.escalate)),
 		kind: String(r.kind ?? 'task'),
+		team_id: r.team_id == null ? null : Number(r.team_id),
+		member_id: r.member_id == null ? null : Number(r.member_id),
+		interrupt_count: Number(r.interrupt_count ?? 0),
+		exempt: JSON.parse(String(r.exempt ?? '[]')),
+		pool_order: Number(r.pool_order ?? 100),
+		origin: r.origin == null ? null : String(r.origin),
+		why: r.why == null ? null : String(r.why),
+		team_item: Number(r.team_item ?? 0),
+		pool_orig: r.pool_orig == null ? null : String(r.pool_orig),
+		stop_note: r.stop_note == null ? null : String(r.stop_note),
+		needs_reassign: Number(r.needs_reassign ?? 0),
+		net_read: Number(r.net_read ?? 0),
+		local_tools: Number(r.local_tools ?? 0),
 	};
 }
 
@@ -226,6 +470,23 @@ const UPDATABLE = new Set([
 	'export_info',
 	'no_review',
 	'escalate',
+	'model',
+	'effort',
+	'team_id',
+	'member_id',
+	'interrupt_count',
+	'exempt',
+	// 第 2b 步：1 / 2 级申请批准后放开这件活的范围
+	'allow',
+	'pool_order',
+	'origin',
+	'why',
+	'team_item',
+	'pool_orig',
+	'stop_note',
+	'needs_reassign',
+	'net_read',
+	'local_tools',
 	'last_report',
 	'reason',
 ]);
@@ -239,6 +500,17 @@ export class Store {
 		this.db.exec('pragma journal_mode = wal; pragma busy_timeout = 5000;');
 		this.db.exec(SCHEMA);
 		this.migrate();
+		this.db.exec(TEAM_SCHEMA);
+		// 第 3b 步挑错后加的列（开发期间建过的库补上；team_releases 要在 TEAM_SCHEMA 之后才有）
+		const rcols = new Set((this.db.prepare('pragma table_info(team_releases)').all() as Row[]).map((r) => String(r.name)));
+		if (!rcols.has('reapplied_by')) this.db.exec('alter table team_releases add column reapplied_by integer');
+		// 第 5 步加的列（预算挡住的程度、收尾时组员都做完的时间）
+		const tcols = new Set((this.db.prepare('pragma table_info(teams)').all() as Row[]).map((r) => String(r.name)));
+		if (!tcols.has('budget_hold')) this.db.exec('alter table teams add column budget_hold integer not null default 0');
+		if (!tcols.has('handoff_at')) this.db.exec('alter table teams add column handoff_at text');
+		// 第 5d 步：两个开关（联网查资料 / 本机工具，建组时定；旧代码不读）
+		if (!tcols.has('net_read')) this.db.exec('alter table teams add column net_read integer not null default 0');
+		if (!tcols.has('local_tools')) this.db.exec('alter table teams add column local_tools integer not null default 0');
 	}
 
 	// 旧库缺的列在这里补，避免已有队列数据丢失
@@ -274,6 +546,26 @@ export class Store {
 			['export_info', 'text'],
 			['no_review', 'integer not null default 0'],
 			['escalate', 'text'],
+			['model', 'text'],
+			['effort', 'text'],
+			// 工作组（第 2a 步）
+			['team_id', 'integer'],
+			['member_id', 'integer'],
+			['interrupt_count', 'integer not null default 0'],
+			['exempt', "text not null default '[]'"],
+			// 工作组（第 2b 步）：组长加活时用
+			['pool_order', 'integer not null default 100'],
+			['origin', 'text'],
+			// 第 3a 步：任务池里的活“为什么要做”
+			['why', 'text'],
+			['team_item', 'integer not null default 0'],
+			['pool_orig', 'text'],
+			// 第 3b 步：组长叫停带的新说明；额度用完停下、等组长改派
+			['stop_note', 'text'],
+			['needs_reassign', 'integer not null default 0'],
+			// 第 5d 步：普通任务的两个开关（旧代码不读，等于关）
+			['net_read', 'integer not null default 0'],
+			['local_tools', 'integer not null default 0'],
 		]) {
 			if (!cols.has(col)) this.db.exec(`alter table tasks add column ${col} ${ddl}`);
 		}
@@ -356,8 +648,9 @@ export class Store {
 		return Number(r.c);
 	}
 
+	// 工作组的活不算在内：自动接手（takeovers）、判断难度都不能碰它们（换代理会清掉组员的会话、搬出隔间）
 	queuedFor(agent: string): Task[] {
-		return (this.db.prepare(`select * from tasks where status = 'queued' and agent = ? and archived = 0 order by id`).all(agent) as Row[]).map(toTask);
+		return (this.db.prepare(`select * from tasks where status = 'queued' and agent = ? and archived = 0 and team_id is null order by id`).all(agent) as Row[]).map(toTask);
 	}
 
 	agentPause(agent: string): { until: string; reason: string } | null {
@@ -381,12 +674,18 @@ export class Store {
 		subagentLimits?: Record<string, number>;
 		noReview?: boolean;
 		escalate?: string[] | null;
+		model?: string | null;
+		effort?: string | null;
+		// 工作组的活：属于哪个组、哪个座位（第 2b / 3 步建活时填；普通任务不写）
+		teamId?: number | null;
+		memberId?: number | null;
+		status?: TaskStatus;
 	}): number {
 		const ts = nowIso();
 		const r = this.db
 			.prepare(
-				`insert into tasks (project, title, spec, allow, readonly, agent, status, max_attempts, subagent_limits, no_review, escalate, created_at, updated_at)
-				 values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
+				`insert into tasks (project, title, spec, allow, readonly, agent, status, max_attempts, subagent_limits, no_review, escalate, model, effort, team_id, member_id, created_at, updated_at)
+				 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				t.project,
@@ -395,10 +694,15 @@ export class Store {
 				JSON.stringify(t.allow),
 				JSON.stringify(t.readonly),
 				t.agent,
+				t.status ?? 'queued',
 				t.maxAttempts,
 				JSON.stringify(t.subagentLimits ?? {}),
 				t.noReview ? 1 : 0,
 				t.escalate == null ? null : JSON.stringify(t.escalate),
+				t.model || null,
+				t.effort || null,
+				t.teamId ?? null,
+				t.memberId ?? null,
 				ts,
 				ts,
 			);
@@ -426,7 +730,11 @@ export class Store {
 	// 只清除已经结束的任务；返回实际清除的数量
 	archive(ids: number[]): number {
 		let n = 0;
-		const stmt = this.db.prepare(`update tasks set archived = 1, updated_at = ? where id = ? and archived = 0 and status in ('accepted', 'rejected', 'cancelled', 'merged')`);
+		// 工作组的活：组还没结束时不清（组聊、任务池还要用这些记录）
+		const stmt = this.db.prepare(
+			`update tasks set archived = 1, updated_at = ? where id = ? and archived = 0 and status in ('accepted', 'rejected', 'cancelled', 'merged')
+			 and (team_id is null or team_id in (select id from teams where status in ('done', 'cancelled')))`,
+		);
 		for (const id of ids) n += Number(stmt.run(nowIso(), id).changes);
 		return n;
 	}
@@ -439,14 +747,32 @@ export class Store {
 		return t.depends_on.every((id) => (q.get(id) as Row | undefined)?.status === 'merged');
 	}
 
+	// 组长（kind = team-lead）不走这里，由工作组自己叫醒（第 2b 步）；交给“自动”的不会是工作组的活，以防万一也排除。
+	// 工作组的活：同一个座位同时只跑一件（一个隔间、一个会话），这个座位还有活在运行 / 验收 / 复核就先不领。
+	// 第 5 步预算：组被预算挡住（budget_hold）时不领新活；只到 100%（= 1）时，开过工的（attempts 表里有这件的记录，
+	// 例如 120% 叫停后放回排队、被重启打断的，哪怕是第一轮）接着做；到 120%（= 2）一律不领
 	claimNextQueued(agent: string): Task | null {
-		const rows = this.db.prepare(`select * from tasks where status = 'queued' and agent = ? order by id`).all(agent) as Row[];
+		const rows = this.db
+			.prepare(
+				`select * from tasks where status = 'queued' and agent = ? and kind != 'team-lead' and (? != 'auto' or team_id is null)
+				 and (team_id is null or coalesce((select tm.budget_hold from teams tm where tm.id = tasks.team_id), 0) = 0
+				      or ((select tm.budget_hold from teams tm where tm.id = tasks.team_id) = 1 and exists (select 1 from attempts a where a.task_id = tasks.id)))
+				 and (member_id is null or not exists (select 1 from tasks b where b.member_id = tasks.member_id and b.id != tasks.id and b.status in ('running', 'gating', 'reviewing')))
+				 order by id`,
+			)
+			.all(agent, agent) as Row[];
 		const r = rows.map(toTask).find((t) => this.dependenciesMet(t));
 		if (!r) return null;
 		const changed = this.db
 			.prepare(`update tasks set status = 'running', updated_at = ? where id = ? and status = 'queued'`)
 			.run(nowIso(), r.id);
 		return changed.changes === 1 ? this.getTask(r.id) : null;
+	}
+
+	// 按编号领取一件排队中的任务（还是“排队”才改成“运行中”，防两处同时领）；给工作组叫醒组长用
+	claimTaskById(id: number): Task | null {
+		const changed = this.db.prepare(`update tasks set status = 'running', updated_at = ? where id = ? and status = 'queued'`).run(nowIso(), id);
+		return changed.changes === 1 ? this.getTask(id) : null;
 	}
 
 	updateTask(id: number, fields: Partial<Task>): void {
@@ -533,12 +859,13 @@ export class Store {
 		return { tokensIn: Number(r.i), tokensOut: Number(r.o), tokensCacheRead: Number(r.c), attempts: Number(r.n) };
 	}
 
-	// 调度器崩溃或被关掉时，正在跑的任务没有结果，交给人判断是否重跑
+	// 调度器崩溃或被关掉时，正在跑的任务没有结果，交给人判断是否重跑。
+	// 工作组的活不在这里处理：交给 src/team/recover.ts（带会话和隔间接着做）
 	recoverInterrupted(): number {
 		const r = this.db
 			.prepare(
 				`update tasks set status = 'needs_human', reason = '调度器重启时该任务被中断，请确认后 retry', updated_at = ?
-				 where status in ('running', 'gating')`,
+				 where status in ('running', 'gating') and team_id is null`,
 			)
 			.run(nowIso());
 		return Number(r.changes);

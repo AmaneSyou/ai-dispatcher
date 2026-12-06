@@ -3,7 +3,6 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="dispatcher-token" content="__DISPATCHER_TOKEN__">
 <title>AI 调度器</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/style.css">
@@ -13,6 +12,7 @@
 	<div class="brand"><img src="/favicon.ico" alt="" width="22" height="22"><span>AI 调度器</span></div>
 	<nav id="tabs" aria-label="页面">
 		<button type="button" data-tab="board" class="on">任务</button>
+		<button type="button" data-tab="team">工作组</button>
 		<button type="button" data-tab="new">新建任务</button>
 		<button type="button" data-tab="quota">额度</button>
 		<button type="button" data-tab="settings">设置</button>
@@ -21,6 +21,8 @@
 		<button type="button" data-tab="help">帮助</button>
 	</nav>
 	<div class="right">
+		<button type="button" id="auditBadge" class="pill bad" hidden></button>
+		<button type="button" id="teamBadge" class="pill warn" hidden></button>
 		<span id="live" class="pill">连接中…</span>
 		<button type="button" id="quit" class="btn ghost danger">退出调度器</button>
 	</div>
@@ -30,7 +32,16 @@
 	<section id="tab-board" class="tab on">
 		<div id="agentStrip" class="strip"></div>
 		<p id="firstHint" class="panel firsthint" hidden>第一次用？先看 <button type="button" class="link" data-goto-help="h-start">帮助 → 三分钟上手</button>，或者到“设置 → 项目”点“创建演示项目”试一个任务。想了解一次复杂任务从立项到验收怎么走，看 <button type="button" class="link" data-goto-help="h-flow">完整流程示例</button>。</p>
+		<div class="teamstrip" hidden>
+			<div id="teamCards" class="teamcards"></div>
+			<label class="inline teamtoggle"><input type="checkbox" id="showTeamTasks">显示工作组的活</label>
+		</div>
 		<div id="board" class="board"></div>
+	</section>
+
+	<!-- 工作组（第 4 步）：内容全部由 app.js 的 renderTeam 用 DOM 搭（AI 写的内容一律按纯文本显示） -->
+	<section id="tab-team" class="tab">
+		<div id="teamRoot"></div>
 	</section>
 
 	<section id="tab-new" class="tab">
@@ -38,7 +49,7 @@
 			<h2>新建任务</h2>
 			<p class="hint">写得越具体，便宜的 AI 越容易一次做对。任务会在独立的副本里完成，不会直接改动你的项目，最后由你决定是否接受。</p>
 			<div class="row two">
-				<label>项目
+				<label for="f-project">项目 <button type="button" class="link" id="f-newProject">＋ 新建项目</button>
 					<select id="f-project" required></select>
 				</label>
 				<label>交给谁
@@ -52,7 +63,17 @@
 					</select>
 				</label>
 			</div>
-			<p id="noProject" class="warnbox" hidden>还没有登记项目。可以先到“设置 → 项目”里添加，或者 <button type="button" class="link" id="makeDemo">创建一个演示项目</button> 试试。</p>
+			<!-- 这个任务单独用的模型 / 思考强度；默认跟设置一样。勾了“先拆分”时是给负责拆分的 AI 用的 -->
+			<div class="row two" id="f-modelRow">
+				<label>模型 <span class="opt" id="f-model-hint">只对这个任务生效，默认跟设置里这家的一样</span>
+					<select id="f-model"><option value="">跟设置一样</option></select>
+					<input id="f-model-custom" hidden placeholder="输入模型名，例如 claude-opus-5-5">
+				</label>
+				<label id="f-effort-wrap">思考强度 <span class="opt">不选 = 跟设置一样；单独选了模型时用那个模型自己的默认</span>
+					<select id="f-effort"><option value="">跟设置一样</option></select>
+				</label>
+			</div>
+			<p id="noProject" class="warnbox" hidden>还没有登记项目。可以点上面的“＋ 新建项目”建一个空项目，或者到“设置 → 项目”里登记已有的仓库，或者 <button type="button" class="link" id="makeDemo">创建一个演示项目</button> 试试。</p>
 			<label>标题
 				<input id="f-title" required maxlength="120" placeholder="例如：给标签筛选加上“全部清除”按钮">
 			</label>
@@ -78,7 +99,7 @@
 			<fieldset class="subset">
 				<legend>大任务</legend>
 				<label class="inline"><input type="checkbox" id="f-split">先拆分成小任务</label>
-				<p class="hint">适合大任务：先让一个 AI 读代码、列出小任务清单，你看过（可以改）并批准后才开始做。勾选后，上面的“交给谁”和子代理设置都是给小任务用的。</p>
+				<p class="hint">适合大任务：先让一个 AI 读代码、列出小任务清单，你看过（可以改）并批准后才开始做。勾选后，上面的“交给谁”和子代理设置都是给小任务用的；上面的“模型 / 思考强度”是给负责拆分的 AI 用的（小任务的模型在批准方案时逐项选）。</p>
 				<div class="row two" id="splitOpts" hidden>
 					<label>由谁来拆分
 						<select id="f-planner">
@@ -94,6 +115,13 @@
 					<p class="hint">不勾就要你逐个点“合并到项目”。有先后关系的小任务，要等前一项合并后才开始。自动合并同样先复检，可以撤销。</p>
 				</div>
 				</div>
+			</fieldset>
+			<fieldset class="subset">
+				<legend>联网查资料 / 本机工具 <span class="opt">都默认不开；规则和工作组一样</span></legend>
+				<label class="inline"><input type="checkbox" id="f-netRead">允许它联网查资料</label>
+				<p class="hint">只读：能搜索、看网页；不能往电脑上下载、安装东西。联网工具能把读到的内容通过网址带出去：它能读到的东西（项目代码等）理论上可能被发出去，凭据目录读不到。<span id="f-netRead-who"></span></p>
+				<label class="inline"><input type="checkbox" id="f-localTools">允许它用本机工具</label>
+				<p class="hint">REA 逆向分析、本地 ComfyUI 生图等，不花钱；在线付费生图（Seedream）始终不允许。ComfyUI 里如果用了要花钱的在线节点，调度器认不出来（没核实过）。<span id="f-localTools-who"></span></p>
 			</fieldset>
 			<div class="row two">
 				<label>最多轮数 <span class="opt">留空用设置里的默认值</span>
@@ -137,6 +165,7 @@
 
 <dialog id="dlg"><div id="dlgBody"></div></dialog>
 <div id="toast" class="toast" role="status" aria-live="polite" popover="manual"></div>
+<div id="relogin" class="stopped" hidden><div><h2>面板没登录</h2><p>为了安全，面板网页里不再带操作口令。请关掉这个窗口，再从右下角托盘图标“打开面板”、桌面上的“AI 调度器”快捷方式或 dispatch app 打开。</p></div></div>
 <div id="stopped" class="stopped" hidden><div><h2>调度器已退出</h2><p>可以关闭这个窗口了。下次双击桌面上的“AI 调度器”即可重新打开。</p></div></div>
 <script src="/app.js"></script>
 </body>

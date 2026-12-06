@@ -188,3 +188,30 @@ test('Codex：默认关闭子代理（multi_agent 实测默认开启）', () => 
 	const args = codexArgs({ enabled: true, concurrency: 1, maxAttempts: 1, timeoutMinutes: 1 }, 'G:/wt', null);
 	assert.ok(args.includes('features.multi_agent=false'));
 });
+
+test('Codex（第 5d 步，12-05 实测）：总是关掉应用 / 生图 / 插件等；联网开关决定 web_search；本机工具按白名单挂 MCP 并自动批准', () => {
+	const cfg = { enabled: true, concurrency: 1, maxAttempts: 1, timeoutMinutes: 1 };
+	const off = codexArgs(cfg, 'G:/wt', null);
+	for (const f of ['features.apps=false', 'features.plugins=false', 'features.computer_use=false', 'features.browser_use=false']) assert.ok(off.includes(f), f);
+	// 12-06 用户定：自带的生图默认打开（用 Codex 自己的额度），用了记一条 builtin_image
+	assert.ok(off.includes('features.image_generation=true'));
+	assert.ok(!off.includes('features.image_generation=false'));
+	assert.ok(off.includes('web_search="disabled"'));
+	assert.ok(!off.some((x) => x.startsWith('mcp_servers.')));
+	const on = codexArgs(cfg, 'G:/wt', 'sid', false, {
+		web: true,
+		localTools: [
+			{ name: 'comfyui', command: 'node', args: ['G:\\x\\index.js'], env: { COMFYUI_PORT: '8188' }, allow: ['get_system_stats', 'generate_image:image', 'generate_image:upscale'] },
+			{ name: 'empty', command: 'x', allow: [] },
+		],
+	});
+	assert.ok(on.includes('web_search="live"'));
+	assert.ok(on.includes('mcp_servers.comfyui.command="node"'));
+	assert.ok(on.includes('mcp_servers.comfyui.args=["G:\\\\x\\\\index.js"]'), '反斜杠按 TOML 转义');
+	assert.ok(on.includes('mcp_servers.comfyui.env.COMFYUI_PORT="8188"'));
+	assert.ok(on.includes('mcp_servers.comfyui.enabled_tools=["get_system_stats","generate_image"]'), '“工具名:action”只交工具名、去重');
+	assert.ok(on.includes('mcp_servers.comfyui.default_tools_approval_mode="approve"'));
+	assert.ok(!on.some((x) => x.startsWith('mcp_servers.empty')), '白名单为空的不挂');
+	assert.deepEqual(on.slice(0, 3), ['exec', 'resume', '--json']);
+	assert.deepEqual(on.slice(-2), ['sid', '-']);
+});

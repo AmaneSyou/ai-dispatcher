@@ -65,6 +65,26 @@ test('可疑改动扫描：引用凭据判失败，钻空子写法只提醒', ()
 	assert.equal(scanAddedLines(diff('src/a.js', 'export const add = (a, b) => a + b;')).warn.length, 0);
 });
 
+// 12-06 实测 #48：说明里写“图从 .codex\generated_images\… 复制来”不判失败；别的 .codex 路径、带 .. 的照旧拦
+test('可疑改动扫描：Codex 生图文件夹的路径不算引用凭据', () => {
+	const ok = [
+		'图片从 "C:\\Users\\A\\.codex\\generated_images\\01a249c0-dc9a\\exec-2bbce10e.png" 复制，大小 861,602 字节。',
+		'来源：~/.codex/generated_images/abc/exec-1.png',
+		'"src": "C:\\\\Users\\\\A\\\\.codex\\\\generated_images\\\\abc\\\\exec-1.png"',
+		'见 C:\\Users\\A\\.codex\\generated_images',
+	];
+	for (const l of ok) assert.equal(scanAddedLines(diff('notes/a.md', l)).fail.length, 0, l);
+	const bad = [
+		'C:\\Users\\A\\.codex\\generated_images\\..\\auth.json',
+		'~/.codex/generated_images/../config.toml',
+		'"C:\\\\Users\\\\A\\\\.codex\\\\generated_images\\\\..\\\\sessions"',
+		'复制了 C:\\Users\\A\\.codex\\generated_images\\a\\x.png，又看了 C:\\Users\\A\\.codex\\config.toml',
+		'C:\\Users\\A\\.codex\\generated_images_x\\a.png',
+		'C:\\Users\\A\\.codex\\sessions\\a.jsonl',
+	];
+	for (const l of bad) assert.equal(scanAddedLines(diff('notes/a.md', l)).fail.length, 1, l);
+});
+
 // 11-30 #21、#22：凭据目录名不再原样列给 worker（它会拿去搜，被审计终止），但验收照样拦
 test('禁止修改清单不写出凭据目录名', async () => {
 	const { forbiddenList } = await import('../src/prompts.ts');

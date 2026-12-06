@@ -142,12 +142,19 @@ test('并发上限：concurrency=2 时同时最多跑 2 个', async () => {
 	const { cfg, store } = await setup();
 	let running = 0;
 	let peak = 0;
+	// 前两个要等到两个都开始了（最多等 20 秒）才放行：原来只等 50 毫秒，机器忙时第一个可能在第二个开始前就结束了（偶发 peak=1）
+	let started = 0;
+	let open!: () => void;
+	const both = new Promise<void>((r) => (open = r));
 	const adapter: Adapter = {
 		name: 'dsh',
 		async run(i) {
 			running++;
 			peak = Math.max(peak, running);
-			await new Promise((r) => setTimeout(r, 50));
+			started++;
+			if (started === 2) open();
+			if (started <= 2) await Promise.race([both, new Promise((r) => setTimeout(r, 20_000))]);
+			else await new Promise((r) => setTimeout(r, 50));
 			fs.writeFileSync(path.join(i.worktree, 'src', 'add.js'), 'export const add = (a, b) => a + b;\n');
 			running--;
 			return result();

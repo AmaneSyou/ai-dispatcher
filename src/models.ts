@@ -16,6 +16,21 @@ export type AgentModels = { options: ModelOption[]; updatedAt?: string; source: 
 
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+// 每家能填的思考强度。Codex 多两档；DSH 没有强度设置（空列表）；Claude（API）、Gemini、Claude（Antigravity）和 Claude 一样。
+// 设置页保存和新建任务时的校验都用这一份
+export function effortChoices(agent: string): string[] {
+	if (agent === 'dsh') return [];
+	if (agent === 'codex') return [...CLAUDE_EFFORTS, 'minimal', 'ultra'];
+	return CLAUDE_EFFORTS;
+}
+
+// 检查某家的思考强度：没问题返回 null，有问题返回给人看的原因
+export function effortProblem(agent: string, effort: string): string | null {
+	const ok = effortChoices(agent);
+	if (!ok.length) return `${agent} 没有思考强度设置，不用填强度`;
+	return ok.includes(effort) ? null : `${agent} 的思考强度只能是 ${ok.join(' / ')}（填的是 ${effort}）`;
+}
+
 const CLAUDE_ALIASES: ModelOption[] = [
 	{ value: 'fable', label: 'Fable（最强，最耗额度）', description: '自动使用 Fable 系列最新版' },
 	{ value: 'opus', label: 'Opus（强，较耗额度）', description: '自动使用 Opus 系列最新版' },

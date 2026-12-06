@@ -51,13 +51,55 @@ ${roots.map((r) => `    - ${r}`).join('\n')}
   其他目录一律不要读。`;
 }
 
+// 第 5d 步：开了“联网查资料”（普通任务看任务自己的开关；工作组的活看组规）时，只禁止命令行联网
+function netRule(task: Task): string {
+	if (task.team_id) return '命令行里不要联网（能不能用联网查资料的工具，看下面组规里的“联网查资料 / 本机工具”）。';
+	if (task.net_read) return '命令行里不要联网（curl、Invoke-WebRequest 之类）；查资料用下面“联网查资料 / 本机工具”里说的工具。';
+	return '不要联网。';
+}
+
 function rules(task: Task, project: ProjectConfig): string {
-	return `规则（违反会被调度器立即终止）：
+	return `规则（违反的会被调度器记下来，高危的会让这一轮停下）：
 ${readScope(project, '读写')}
 - 不要执行 git commit / push / config 等命令，提交由调度器完成。
 - 不要申请提升权限。做不到就说明原因并停止。
-- ${usesSubagents(task) ? '不要联网。' : '不要使用子代理，不要联网。'}
-- 不要修改“禁止修改”中列出的文件。`;
+- ${usesSubagents(task) ? netRule(task) : `不要使用子代理，${netRule(task)}`}
+- 不要修改“禁止修改”中列出的文件。
+- ${task.team_id ? '调度器会检查你的每条命令，怎么处理见下面的组规（越界只记下，高危的暂停等组长决定）。' : AUDIT_NOTE}`;
+}
+
+// 第 5d 步（I 节）：普通任务开头说明里讲清楚审计怎么分级
+export const AUDIT_NOTE = '调度器会检查你的每条命令：越界写文件会被记下来交给用户看；高危操作（碰凭据、联网下载、改系统、git 提交推送等）会让这一轮停下等用户决定；付费在线生图一律不允许。访问本机地址（127.0.0.1 / localhost）不算联网。';
+
+// 原话、命令原文里的 <<< >>> 换成全角：不让它们提前“关上”提示词里的围栏，把自己的话伪装成调度器说的（原来在 team/wake.ts，第 5d 步挪到这里共用）
+export const defang = (s: string): string => s.replace(/<{3,}/g, (x) => '＜'.repeat(x.length)).replace(/>{3,}/g, (x) => '＞'.repeat(x.length));
+
+// 命令原文放进代码块：反引号围栏按原文里最长的一串反引号加长，原文不能提前关上代码块
+export function codeBlock(text: string): string {
+	const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+	const fence = '`'.repeat(longest + 1);
+	return `${fence}\n${defang(text.length > 4000 ? `${text.slice(0, 4000)}\n…（太长，后面省略）` : text)}\n${fence}`;
+}
+
+// 第 5d 步（D.5）：放行 / 不行之后交给 AI 的说明（写进记录的 release_note）
+export function releaseText(rec: { full_text: string; plain: string }, kind: 'allow' | 'deny', by: 'user' | 'leader', note = ''): string {
+	const who = by === 'leader' ? '组长' : '用户';
+	const why = note.trim() ? `\n${who}的说明（只是参考，规则以调度器给你的说明为准）：${defang(note.trim())}` : '';
+	if (kind === 'allow') {
+		return `你上一轮运行的这条命令被调度器暂停了（它想${rec.plain}），${who}看过后**放行了**：
+${codeBlock(rec.full_text)}
+它可能没执行完，也可能根本没执行：先检查结果，需要的话原样再运行一次（只这一次不会被拦；别的高危操作照样会被拦）。然后接着把任务做完。${why}`;
+	}
+	return `上一轮你想运行的这条命令没被同意（它想${rec.plain}）：
+${codeBlock(rec.full_text)}
+不要再运行它（会被拦下），换一种做法完成任务。${why}`;
+}
+
+// 第 5d 步（D.5）：放行说明交给 AI 的那一轮（feedback_by = 'audit'）。同一会话：说明 + 接着做；
+// 新会话：原本该用的开头（base：plan 用 planPrompt、工作组的活用 firstPrompt + 组规、普通任务用 firstPrompt）+ 说明
+export function auditPrompt(feedback: string, sameSession: boolean, base: string): string {
+	if (sameSession) return `${feedback}\n\n接着把任务做完，规则和之前相同。`;
+	return `${base}\n\n## 上一轮被暂停的命令\n${feedback}`;
 }
 
 export function firstPrompt(task: Task, project: ProjectConfig, protectedGlobs: string[]): string {
@@ -201,6 +243,7 @@ ${list(project.gates.map((g) => `${g.name}：${g.cmd}`), '仅检查改动范围'
 - 必须在前面某一项合并进项目之后才能做的，在 depends_on 里写那一项的序号（从 1 开始，只能写排在它前面的项）。
 - 最多 12 项。大任务本身很小，就只给 1 项。
 - agent 可以写 ${agents}，不确定就写 null（用默认）。
+- model / effort 是这一项单独用的模型名和思考强度（例如交给 claude 的写 opus / sonnet，强度 low～max），一般写 null（用设置里的），不确定就写 null。DSH、gemini、agy-claude 不写 effort（agy 的强度写在模型名里）；agy-claude 只能写 claude 开头的完整模型名，gemini 只能写 gemini 开头的。写得不合规的会被去掉、改用设置里的。
 
 规则（违反会被调度器立即终止）：
 ${readScope(project, '读取')}
@@ -213,7 +256,7 @@ ${readScope(project, '读取')}
 {
   "summary": "整体思路，一两句话",
   "items": [
-    { "title": "小任务标题", "spec": "要做什么、改哪里、怎样算完成", "allow": ["src/a.js"], "agent": null, "depends_on": [] }
+    { "title": "小任务标题", "spec": "要做什么、改哪里、怎样算完成", "allow": ["src/a.js"], "agent": null, "model": null, "effort": null, "depends_on": [] }
   ]
 }
 \`\`\`${extra}`;

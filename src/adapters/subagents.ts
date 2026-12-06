@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type { AuditContext, AuditVerdict } from '../audit.ts';
-import { auditToolCall } from '../audit.ts';
+import { auditToolCall, verdictOf } from '../audit.ts';
+import { stopsRound, tagVerdict } from './verdict.ts';
 import type { Usage } from './types.ts';
 
 const zstd = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync;
@@ -111,9 +112,10 @@ export class SubagentWatcher {
 				seen.add(c.callId);
 				const v = auditToolCall(c.name, c.args, this.audit);
 				if (v.level === 'ok') continue;
-				const tagged = { ...v, reason: `子代理 ${s.id.slice(0, 8)}：${v.reason}` };
+				// 第 5d 步：按“谁在跑”贴动作（越界只提醒、高危停下等放行），只有要停下的才结束整个 DSH
+				const tagged = tagVerdict({ ...v, reason: `子代理 ${s.id.slice(0, 8)}：${v.reason}` }, `子代理:${c.name}`, c.args, this.audit);
 				this.onViolation(tagged, `子代理:${c.name}`);
-				if ((v.level === 'block' || v.level === 'escalation') && !stop) stop = tagged;
+				if (stopsRound(tagged) && !stop) stop = tagged;
 			}
 		}
 		return stop;
@@ -243,9 +245,11 @@ export class CodexSubagentWatcher {
 		const main = this.mainThreadId();
 		if (!main) return null;
 		let stop: AuditVerdict | null = null;
-		const flag = (v: AuditVerdict, tool: string) => {
+		// 第 5d 步：按“谁在跑”贴动作；超过数量是越界类（只提醒，用户 15:4x 定），只有要停下的才结束 Codex
+		const flag = (v0: AuditVerdict, tool: string, input: unknown) => {
+			const v = tagVerdict(v0, tool, input, this.audit);
 			this.onViolation(v, tool);
-			if ((v.level === 'block' || v.level === 'escalation') && !stop) stop = v;
+			if (stopsRound(v) && !stop) stop = v;
 		};
 		for (const f of this.files()) {
 			let r: CodexRollout | null = null;
@@ -258,7 +262,7 @@ export class CodexSubagentWatcher {
 			if (!r?.parent || (r.parent !== main && !this.rollouts.has(r.parent))) continue;
 			if (!this.rollouts.has(r.id) && this.rollouts.size + 1 > this.max) {
 				this.rollouts.set(r.id, r);
-				flag({ level: 'block', reason: `Codex 这一轮派出的子代理超过允许的 ${this.max} 个` }, '子代理:spawn_agent');
+				flag(verdictOf('subagent_over', 'block', `Codex 这一轮派出的子代理超过允许的 ${this.max} 个`), '子代理:spawn_agent', { subagent: r.id });
 			}
 			this.rollouts.set(r.id, r);
 			const seen = this.seenCalls.get(r.id) ?? new Set<string>();
@@ -267,7 +271,7 @@ export class CodexSubagentWatcher {
 				if (seen.has(c.callId)) continue;
 				seen.add(c.callId);
 				const v = auditToolCall(c.tool, c.input, this.audit);
-				if (v.level !== 'ok') flag({ ...v, reason: `子代理 ${r.id.slice(-8)}：${v.reason}` }, `子代理:${c.tool}`);
+				if (v.level !== 'ok') flag({ ...v, reason: `子代理 ${r.id.slice(-8)}：${v.reason}` }, `子代理:${c.tool}`, c.input);
 			}
 		}
 		return stop;

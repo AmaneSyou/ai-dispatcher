@@ -24,6 +24,16 @@ Every task runs in its own isolated git worktree. The dispatcher checks the resu
 - **Live safety audit** — every tool call is checked; writing outside the worktree, reading credentials, `git push`, privilege escalation, etc. stop the agent immediately.
 - **GUI** — a local web panel (opened as an Edge app window), tray icon, Windows notifications, custom background and transparency, and a built-in **Help** page with tutorials and an FAQ.
 
+## What's new in v0.4
+
+- **Teams**: a leader (splits the work, assigns it, answers questions) runs several members toward one big goal. Each member works in its own copy of the project; finished work goes to a team branch first and reaches your main branch only after you approve (re-checked in a temporary copy, backed up and tagged). Leaders and members can be different AIs, all team chat is visible on the **工作组** (Team) tab, and a team can have a USD / token budget. The team folder is set by `team.root` in the config. CLI: `team new`, `team show`, `team approve`.
+- **Tiered audit**: out-of-scope actions are logged as warnings for the leader and you to review; risky ones (deleting files, touching protected files, installing dependencies, downloading, reading outside the project) wait for the leader's approval (members) or yours (leaders and ordinary tasks); anything touching credentials or permissions can only be approved by you; paid online image generation always stops the agent. Audit records are shown by `audit` and in the panel.
+- **Web lookup / local tools switches**, per task and per team, off by default. Web access is read-only; local tools (MCP servers such as reverse-engineering or local image generation) are allow-listed, and DSH goes through the dispatcher's own allow-list gate.
+- **Built-in image generation** of Codex and Gemini is allowed by default (it uses their own account quota); each use leaves a reminder in the audit log. Gemini sub-agents are now audited step by step.
+- Pick a model and reasoning effort per task.
+- **New empty project** from the panel: the dispatcher creates the folder, initializes git, makes the first commit and registers it (only in a missing or empty folder).
+- The panel now opens with a one-time code.
+
 ## What's new in v0.3
 
 - **Claude (API)** agent: runs through the Claude Agent SDK with your Anthropic API key, with per-round and per-day USD caps. You can also make every Claude job in the dispatcher use the API key, keeping your subscription quota for yourself.
@@ -65,7 +75,7 @@ The interface is currently in Simplified Chinese. The **帮助** (Help) tab expl
 
 ## Status
 
-v0.3. Windows only. Phone remote control is not implemented yet.
+v0.4. Windows only. Phone remote control is not implemented yet.
 
 ## License
 

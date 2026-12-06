@@ -14,19 +14,22 @@ import { run, timestampSlug } from './util.ts';
 
 export type MergeOutcome = { ok: boolean; message: string; conflicts?: string[] };
 
-async function tempWorktree(cfg: Config, repo: string, ref: string, label: string): Promise<string> {
+// 工作组的活不走这里的合并 / 撤销：会合进项目主干、删掉组员的隔间（第 3a 步起由 src/team/merge-team.ts 合进工作组分支）
+export const TEAM_TASK_MERGE_MSG = '这是工作组的活，不能用普通的合并 / 撤销合并，请在工作组页面操作';
+
+export async function tempWorktree(cfg: Config, repo: string, ref: string, label: string): Promise<string> {
 	const dir = path.join(workPaths(cfg).worktrees, `_merge-${label}-${timestampSlug()}`);
 	await git(cfg.git, repo, ['worktree', 'prune']);
 	await git(cfg.git, repo, ['worktree', 'add', '--detach', dir, ref]);
 	return dir;
 }
 
-async function dropTemp(cfg: Config, repo: string, dir: string): Promise<void> {
+export async function dropTemp(cfg: Config, repo: string, dir: string): Promise<void> {
 	await removeWorktree(cfg.git, repo, dir).catch(() => {});
 }
 
 // 把基线分支移到 newSha。你正检出基线分支时：只允许在干净工作区上快进，绝不覆盖你的未提交改动
-async function advanceBase(cfg: Config, repo: string, base: string, oldSha: string, newSha: string): Promise<void> {
+export async function advanceBase(cfg: Config, repo: string, base: string, oldSha: string, newSha: string): Promise<void> {
 	const head = await run(cfg.git, ['-C', repo, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {});
 	if (head.code === 0 && head.stdout.trim() === base) {
 		const dirty = (await git(cfg.git, repo, ['status', '--porcelain', '--untracked-files=no'])).trim();
@@ -38,9 +41,10 @@ async function advanceBase(cfg: Config, repo: string, base: string, oldSha: stri
 	await git(cfg.git, repo, ['update-ref', `refs/heads/${base}`, newSha, oldSha]);
 }
 
-// 合并和撤销排队一个个来：几个子任务同时通过并自动合并时，不会抢着移动同一个分支
+// 合并和撤销排队一个个来：几个子任务同时通过并自动合并时，不会抢着移动同一个分支。
+// 工作组的活合进工作组分支（src/team/merge-team.ts）也排在这同一条队里
 let queue: Promise<unknown> = Promise.resolve();
-function serial<T>(fn: () => Promise<T>): Promise<T> {
+export function serial<T>(fn: () => Promise<T>): Promise<T> {
 	const next = queue.then(fn, fn);
 	queue = next.catch(() => {});
 	return next;
@@ -57,6 +61,7 @@ export function undoMerge(cfg: Config, store: Store, id: number): Promise<MergeO
 async function doMerge(cfg: Config, store: Store, id: number): Promise<MergeOutcome> {
 	const t = store.getTask(id);
 	if (!t) throw new Error(`找不到任务 #${id}`);
+	if (t.team_id) throw new Error(TEAM_TASK_MERGE_MSG);
 	if (!['passed', 'accepted'].includes(t.status)) throw new Error('只有“待验收”或“已接受”的任务可以合并');
 	if (!t.branch) throw new Error('这个任务没有分支，无法合并');
 	const p = cfg.projects[t.project];
@@ -110,6 +115,7 @@ async function doMerge(cfg: Config, store: Store, id: number): Promise<MergeOutc
 async function doUndo(cfg: Config, store: Store, id: number): Promise<MergeOutcome> {
 	const t = store.getTask(id);
 	if (!t) throw new Error(`找不到任务 #${id}`);
+	if (t.team_id) throw new Error(TEAM_TASK_MERGE_MSG);
 	if (t.status !== 'merged' || !t.merge_sha) throw new Error('这个任务没有处于“已合并”状态');
 	const p = cfg.projects[t.project];
 	if (!p) throw new Error(`未知项目 ${t.project}`);

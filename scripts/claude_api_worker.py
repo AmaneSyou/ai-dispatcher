@@ -92,6 +92,8 @@ async def main() -> int:
         allowed_tools=list(job.get("allowedTools") or []),
         permission_mode="acceptEdits",
         strict_mcp_config=True,
+        # 第 5d 步：本机工具（只含调度器授权的服务；没打开就是空的）
+        mcp_servers=job.get("mcpServers") or {},
         max_budget_usd=float(job["maxBudgetUsd"]),
         model=job.get("model") or None,
         effort=job.get("effort") or None,

@@ -24,7 +24,7 @@ test('默认受保护路径', () => {
 	assert.ok(!matchAny('src/env.ts', DEFAULT_PROTECTED));
 	// 验收时会被执行的构建配置
 	assert.ok(matchAny('src-tauri/build.rs', DEFAULT_PROTECTED));
-	assert.ok(matchAny('src-tauri/reina-path/build.rs', DEFAULT_PROTECTED));
+	assert.ok(matchAny('src-tauri/app-path/build.rs', DEFAULT_PROTECTED));
 	assert.ok(matchAny('src-tauri/.cargo/config.toml', DEFAULT_PROTECTED));
 	assert.ok(matchAny('rust-toolchain.toml', DEFAULT_PROTECTED));
 	assert.ok(matchAny('.npmrc', DEFAULT_PROTECTED));

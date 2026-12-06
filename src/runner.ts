@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { watchSpawns } from './adapters/jsonl.ts';
 import type { Adapter, AgentRunResult, Usage } from './adapters/types.ts';
 import { ENV_ERROR_CODES } from './adapters/types.ts';
 import type { Config, ProjectConfig } from './config.ts';
-import { agentLimits, DEFAULT_ESCALATION, DEFAULT_PROTECTED, JUDGE_AGENTS, REVIEW_ORDER, reviewOf, sensitiveDirs, triageOf, workPaths } from './config.ts';
+import { agentLimits, askWaitFor, DEFAULT_ESCALATION, DEFAULT_PROTECTED, DISPATCHER_PORTS, JUDGE_AGENTS, localDenyPortsOf, localToolGrants, protectedWriteDirs, REVIEW_ORDER, reviewOf, sensitiveDirs, teamOf, triageOf, workPaths } from './config.ts';
+import type { AuditRecord, RecordBase } from './audit-records.ts';
+import { aiDidNotRun, applyHold, approve, approvedCommands, approvedFor, AUDIT_BY, auditSink, closePendingOfAttempt, closeRecord, deny, expireUnused, getRecord, holdsToRecover, markDelivered, newNotesCount, postCheck, recoverHolds, releaseNoteFor, sweepAudit, takeHold, unclaimApproved } from './audit-records.ts';
 import type { Store, Task } from './db.ts';
 import { subagentLimit } from './db.ts';
 import type { GateReport } from './gates.ts';
@@ -12,8 +15,23 @@ import { attachWorktree, branchExists, changedSince, commitAll, createWorktree, 
 import { mergeTask } from './merge.ts';
 import { enabledAgents, extractJson, extractPlan, normalizePlan } from './plan.ts';
 import type { DependencyInfo } from './prompts.ts';
-import { dependencyNotes, escalationPrompt, feedbackPrompt, firstPrompt, planPrompt, retryPrompt, reviewPrompt, triagePrompt } from './prompts.ts';
-import { tail, timestampSlug } from './util.ts';
+import { BUILTIN_IMAGE, grantsFor, switchesOf, switchNotes } from './caps.ts';
+import { auditPrompt, dependencyNotes, escalationPrompt, feedbackPrompt, firstPrompt, planPrompt, retryPrompt, reviewPrompt, triagePrompt } from './prompts.ts';
+import type { TeamHubOptions } from './team/hub.ts';
+import { teamPreGate } from './team/gates.ts';
+import { HIVE_COMMANDS, TeamHub } from './team/hub.ts';
+import { installTeam } from './team/leader.ts';
+import { safeReadRoots } from './team/perms.ts';
+import { seatLabel } from './team/plain.ts';
+import type { CubiclePrep } from './team/pool.ts';
+import { absorbStopNote, applyStop, assignWork, depsFingerprint, itemPassed, itemPrompt, itemStopped, pooledItem, prepareCubicle, quotaStop, shutdownBeforeStart, shutdownStop, wantsItemPrompt } from './team/pool.ts';
+import { baseBy, conflictPrompt, isRestartBy, memberRules, MERGE_BY, RESTART_BY, restartPrompt, RESUME_BY, resumePrompt, STOP_BY, stopPrompt, teamReminder } from './team/prompts.ts';
+import { getMember, getTeam, insertMessage, membersOf, tx, updateMember } from './team/store.ts';
+import { userLeaderAllow, userLeaderDeny, userMemberDecide } from './team/audit-team.ts';
+import { runLeadRound } from './team/wake.ts';
+import type { SweepFn } from './sweep.ts';
+import { defaultSweep, sweepFailLine, sweepLine } from './sweep.ts';
+import { run, tail, timestampSlug } from './util.ts';
 
 export type RunnerOptions = {
 	cfg: Config;
@@ -26,11 +44,26 @@ export type RunnerOptions = {
 	// 这个代理此刻是否在用付费额度（用于记账和每日上限）
 	paidMode?: (agent: string) => boolean;
 	log?: (msg: string) => void;
+	// 工作组中转（TeamHub）：start() 时开始每秒扫发件箱；false = 不开（默认开）
+	team?: boolean;
+	teamOptions?: TeamHubOptions;
+	// 第 5c 步（冒烟 K10）：中止一轮 AI 后清扫命令行里带这一轮工作区路径的残留进程（src/sweep.ts）。
+	// 不写 = 正式的清扫（只在 Windows 上做；node --test 的测试进程里不写 = 不扫，见 defaultSweep）；测试可以换成假的；false = 不扫
+	sweep?: SweepFn | false;
 };
+
+// 工作组的活：组员工具目录 .hive 不进暂存区、不进提交、不算改动
+const teamExclude = (t: Pick<Task, 'team_id'>): string[] | undefined => (t.team_id ? ['.hive'] : undefined);
 
 const DEFAULT_QUOTA_PAUSE_MINUTES = 30;
 
 const joinWarn = (a: string | null, b: string): string => (a ? `${a}；${b}` : b);
+
+// 换代理时任务单独选的模型要清掉（模型名跟着代理走，例如 Claude 的 opus 交给 Codex 就不认识）；事件里补一句说明
+const modelDropNote = (t: Pick<Task, 'model' | 'effort'>, to: string): string => (t.model || t.effort ? `；模型改用 ${to} 的默认设置` : '');
+
+// 开工日志里的“用什么模型”：任务单独选了才写
+const modelText = (t: Pick<Task, 'model' | 'effort'>): string => (t.model || t.effort ? `，单独用 ${[t.model, t.effort].filter(Boolean).join(' / ')}` : '');
 
 // 这个任务最近一轮有汇报的输出；指定 agent 时只看那家的
 function lastReport(store: Store, taskId: number, agent?: string): string | null {
@@ -84,9 +117,19 @@ export class Runner {
 	quotaWarned = new Map<string, string>();
 	// true = 先不派发（面板已打开，但另一个调度器还拿着运行锁）；面板里加任务时的 tick 也不会派
 	hold = false;
+	// 工作组中转：收发件箱、转信、快照（src/team/hub.ts）
+	team: TeamHub;
+	// 第 5b 步（冒烟 K1）：调度器正在退出（stop() 已调用）。这时被中止的工作组的活不算“取消”，放回任务池、重启后接着做
+	stopping = false;
+	// 第 5c 步（冒烟 K10）：调度器退出时被中止的各轮工作区（目录 → 任务号、这一轮开工的时间）。退出时不一轮一轮地扫（每次都要查一遍进程表，
+	// 会拖慢被打断的活放回任务池），等在跑的都收完尾后在 stop() 里一起扫一次
+	stopSweeps = new Map<string, { taskId: number | null; since: number | null }>();
 
 	constructor(opts: RunnerOptions) {
 		this.opts = opts;
+		this.team = new TeamHub(this, opts.teamOptions);
+		// 第 2b 步：组长命令、权限分级、叫醒组长装进中转（不开工作组时不装，中转保持第 2a 步的默认处理）
+		if (opts.team !== false) installTeam(this.team);
 	}
 
 	log(msg: string): void {
@@ -94,16 +137,99 @@ export class Runner {
 	}
 
 	start(intervalMs = 2000): void {
+		this.stopping = false;
+		// 第 5d 步（D.8）：上次“杀完还没写状态”的等放行记录，按身份停下（普通任务 / 组员的活 → 需要处理，组长 → 组停下）。
+		// 第 5d 步挑错（正确性 1）：照设计放在所有恢复之后、覆盖前面的结果——组长那次没结束的叫醒要先由工作组恢复记成“被打断”、
+		// 交给它的消息放回待办；组员“上一轮 AI 还活着”的检查、打断次数也照常做。
+		// 先记下哪些要恢复（任务还停在“跑着”的；别的关掉，正确性 3），因为后面的恢复会改任务状态。
+		// 工作组恢复的数据库部分在它第一个 await 之前同步做完，recoverInterrupted 也是同步的，所以下面到第一次派活之前不会插进别的事
+		const pending = holdsToRecover(this.opts.store);
+		// 工作组的活先接上（带会话和隔间接着做）；recoverInterrupted 会跳过它们
+		if (this.opts.team !== false) {
+			this.team.recover().then(
+				(notes) => {
+					for (const x of notes) this.log(x);
+				},
+				(e: unknown) => this.log(`恢复工作组时出错：${e instanceof Error ? e.message : String(e)}`),
+			);
+		}
 		const n = this.opts.store.recoverInterrupted();
 		if (n) this.log(`有 ${n} 个任务在上次退出时被中断，已标为“需要你处理”`);
+		const holds = recoverHolds(this, pending);
+		if (holds) this.log(`有 ${holds} 条命令在上次退出时停下等放行，已恢复成“等放行”`);
+		// 派活之前先收一遍发件箱：崩溃前留下的信按上一轮的时间段收下（派活会改写座位的“这一轮开始时间”）
+		if (this.opts.team !== false) this.team.scan();
 		this.tick();
 		this.timer = setInterval(() => this.tick(), intervalMs);
+		if (this.opts.team !== false) this.team.start(teamOf(this.opts.cfg).scanMs);
 	}
 
 	async stop(): Promise<void> {
+		this.stopping = true;
 		if (this.timer) clearInterval(this.timer);
+		this.team.stop();
 		for (const a of this.active.values()) a.abort.abort();
 		await Promise.allSettled([...this.active.values()].map((a) => a.done));
+		// 第 5c 步（冒烟 K10）：被中止的各轮留下的残留进程一起扫一次（还在“正在退出”状态里做，期间不派活）
+		if (this.stopSweeps.size) {
+			const dirs = [...this.stopSweeps.keys()];
+			const vals = [...this.stopSweeps.values()];
+			const ids = [...new Set(vals.map((v) => v.taskId).filter((x): x is number => x != null))];
+			// 一起扫时按最早开工的那一轮算“这一轮以后起的”（各轮都是这次运行里开的）
+			const starts = vals.map((v) => v.since).filter((x): x is number => x != null);
+			this.stopSweeps.clear();
+			await this.sweepDirs(dirs, ids.length === 1 ? ids[0] : null, `调度器退出时（${ids.map((x) => `#${x}`).join('、') || '后台'}被中止）`, starts.length === vals.length ? Math.min(...starts) : null);
+		}
+		// 在跑的都收完尾了：“正在退出”只管 stop() 进行中这段（不派活、被中止的活放回任务池）。
+		// 命令行退出时 stop() 一结束就同步关服务器、结束进程，中间不会再有 tick；
+		// 复位是为了停过的调度器（测试里、或以后先停再接着用）手动 tick 还能派活，不会一直卡着
+		this.stopping = false;
+	}
+
+	// 第 5c 步（冒烟 K10）：这一轮是被中止的（取消、超时、审计叫停、调度器退出、组长 stop / cancel、预算叫停），
+	// 整树结束可能漏掉刚好那一刻新起的子进程：补扫一次命令行里带这一轮工作区路径的残留进程。
+	// 正常结束的轮次不扫。等它扫完再往下走（同一个工作区的下一轮要在这之后才开工；隔间要另存 / 清理也在这之后）。
+	// since：这一轮开工的时间（只结束这之后起的进程，这一轮之前就开着的终端、工具不动）
+	async sweepAfterStop(taskId: number | null, dir: string | null | undefined, r: Pick<AgentRunResult, 'outcome'>, signal?: AbortSignal, since: number | null = null): Promise<void> {
+		if (!dir || (this.opts.sweep ?? defaultSweep()) === false) return;
+		if (!['cancelled', 'timeout', 'killed'].includes(r.outcome) && !signal?.aborted) return;
+		// 调度器正在退出：记下来，stop() 等在跑的都收完尾后一起扫（退出时不会再开新的一轮，不用急着扫）
+		if (this.stopping) {
+			this.stopSweeps.set(dir, { taskId, since });
+			return;
+		}
+		await this.sweepDirs([dir], taskId, '这一轮被中止后', since);
+	}
+
+	// 清扫这些目录（中止一轮后）。出错只记日志
+	async sweepDirs(dirs: string[], taskId: number | null, when: string, since: number | null = null): Promise<void> {
+		const fn = this.opts.sweep ?? defaultSweep();
+		if (fn === false) return;
+		const res = await fn(dirs, { since }).catch((e: unknown) => ({ killed: [], failed: [], error: e instanceof Error ? e.message : String(e) }));
+		const who = taskId ? `#${taskId} ` : '';
+		if (res.error) this.log(`${who}${when}清扫残留进程没做成：${res.error}`);
+		const parts: string[] = [];
+		if (res.killed.length) parts.push(`结束了 ${res.killed.length} 个还占着工作区的残留进程：${sweepLine(res)}`);
+		// 没结束掉的也要记（例如拒绝访问）：不然日志里看不出还有东西占着工作区（挑错 正确性 7 / 安全 6）
+		if (res.failed?.length) parts.push(`有 ${res.failed.length} 个残留进程没结束掉：${sweepFailLine(res)}`);
+		if (!parts.length) return;
+		const text = `${when}，${parts.join('；')}`;
+		this.log(`${who}${text}`);
+		try {
+			this.opts.store.addEvent(taskId, null, 'warn', 'sweep', text);
+		} catch {
+			// 记不下事件不影响
+		}
+		// 工作组的活：组聊里也记一条（纯记录，不打扰；挑错 体验 7）
+		try {
+			const t = taskId ? this.opts.store.getTask(taskId) : null;
+			if (t?.team_id) {
+				const teamId = t.team_id;
+				tx(this.opts.store, () => insertMessage(this.opts.store, teamId, { src: 'dispatcher', dst: 'all', kind: 'system', state: 'logged', task_id: taskId, data: { sweep: 1 }, plain: `【系统】#${taskId} ${text}`, created_at: new Date().toISOString() }));
+			}
+		} catch {
+			// 记不下不影响
+		}
 	}
 
 	activeCount(agent: string): number {
@@ -166,17 +292,27 @@ export class Runner {
 					session_id: null,
 					// 原代理已经做过几轮，就让接手方看到交接说明；还没开始就沿用原来的交接关系
 					handoff_from: t.stage_attempts > 0 ? from : t.handoff_from,
+					model: null,
+					effort: null,
 					reason: `${from} ${why}，改由 ${to} 接手`,
 				});
-				store.addEvent(t.id, null, 'warn', 'takeover', `${from} ${why}，改由 ${to} 接手`);
+				store.addEvent(t.id, null, 'warn', 'takeover', `${from} ${why}，改由 ${to} 接手${modelDropNote(t, to)}`);
 				this.log(`#${t.id} ${from} 接不了，改由 ${to} 接手`);
 			}
 		}
 	}
 
 	tick(): void {
-		if (this.hold) return;
+		// 第 5b 步挑错（正确性 2 / 安全 1）：调度器正在退出（stop() 已调用、在等在跑的收尾）时不再派活、不再领新活：
+		// 不然退出打断后放回任务池的活会被面板按钮触发的 tick 立刻再派出去，新开的那一轮不在 stop() 等的名单里，退出后 AI 进程成了孤儿
+		if (this.hold || this.stopping) return;
 		const { store } = this.opts;
+		// 第 5d 步（D.7）：等放行、但任务 / 组已经走了别的出口的记录关掉（不靠每个出口自己记得关）
+		try {
+			sweepAudit(store, new Date().toISOString());
+		} catch (e) {
+			this.log(`整理等放行的记录时出错：${e instanceof Error ? e.message : String(e)}`);
+		}
 		// CLI 在另一个进程里取消任务时，只改了数据库，这里负责真正停掉
 		for (const [id, a] of this.active) {
 			if (store.getTask(id)?.status === 'cancelled') a.abort.abort();
@@ -185,6 +321,9 @@ export class Runner {
 		// 判断难度、复核都很快，先占位置；它们和普通任务共用各家的同时运行数
 		this.startTriage();
 		this.startReviews();
+		this.startTeamLeads();
+		// 工作组任务池：把活派给空闲的座位（变成排队，下面照常领走）。算运行数时组长那一轮也算在内
+		if (this.opts.team !== false) assignWork(this);
 		for (const [agent, adapter] of Object.entries(this.opts.adapters)) {
 			if (store.agentPause(agent)) continue;
 			const blocked = this.opts.quotaBlock?.(agent) ?? null;
@@ -209,6 +348,33 @@ export class Runner {
 		}
 	}
 
+	// 叫醒了的组长（kind = team-lead、queued）：按编号领走、在组长目录跑一轮（src/team/wake.ts）。
+	// 同时最多 team.maxLeaderRuns 个组长。组长自己不受那家“同时运行数”的限制（有意的：组员都在等组长回答时，
+	// 如果组长也要排队等组员腾位置，就会互相等；组长一轮很短），所以那家最多会比上限多跑 maxLeaderRuns 个；
+	// 组长在跑时算进那家的运行数，普通活会少领
+	startTeamLeads(): void {
+		const { store, cfg } = this.opts;
+		if (this.opts.team === false) return;
+		const max = teamOf(cfg).maxLeaderRuns;
+		let running = [...this.active.keys()].filter((id) => store.getTask(id)?.kind === 'team-lead').length;
+		const rows = store.db.prepare(`select id from tasks where kind = 'team-lead' and status = 'queued' and archived = 0 order by updated_at, id`).all() as { id: number }[];
+		for (const row of rows) {
+			if (running >= max) return;
+			const id = Number(row.id);
+			if (this.active.has(id)) continue;
+			const t = store.getTask(id);
+			if (!t) continue;
+			// 第 5 步：工作组预算到了 100%：不叫醒组长（已经排上队的也先不跑，加了预算再跑）
+			if (t.team_id && Number((store.db.prepare('select budget_hold from teams where id = ?').get(t.team_id) as { budget_hold?: number } | undefined)?.budget_hold ?? 0) > 0) continue;
+			const adapter = this.opts.adapters[t.agent];
+			if (!adapter || !this.usable(t.agent)) continue;
+			const got = store.claimTaskById(id);
+			if (!got) continue;
+			running++;
+			this.launch(got, t.agent, (signal) => runLeadRound(this, got, adapter, signal));
+		}
+	}
+
 	// 等所有能派发的任务结束（测试和 run --once 用）；暂停中的代理的任务留在队列里
 	async drain(): Promise<void> {
 		for (;;) {
@@ -218,10 +384,15 @@ export class Runner {
 		}
 	}
 
+	// 额度用完时那家暂停到什么时候：适配器给了恢复时间就用它，没给就按设置的分钟数
+	quotaUntil(agent: string, r: AgentRunResult): string {
+		const minutes = (this.opts.cfg.agents as Record<string, { quotaPauseMinutes?: number } | undefined>)[agent]?.quotaPauseMinutes ?? DEFAULT_QUOTA_PAUSE_MINUTES;
+		return r.resetAt && r.resetAt > new Date().toISOString() ? r.resetAt : new Date(Date.now() + minutes * 60_000).toISOString();
+	}
+
 	handleQuota(t: Task, agent: string, r: AgentRunResult): void {
-		const { cfg, store } = this.opts;
-		const minutes = (cfg.agents as Record<string, { quotaPauseMinutes?: number } | undefined>)[agent]?.quotaPauseMinutes ?? DEFAULT_QUOTA_PAUSE_MINUTES;
-		const until = r.resetAt && r.resetAt > new Date().toISOString() ? r.resetAt : new Date(Date.now() + minutes * 60_000).toISOString();
+		const { store } = this.opts;
+		const until = this.quotaUntil(agent, r);
 		const when = new Date(until).toLocaleString();
 		store.pauseAgent(agent, until, r.errorMessage ?? '额度用完');
 		// 额度问题不是任务的错：不计轮次，放回队列等恢复
@@ -247,6 +418,17 @@ export class Runner {
 			let t = task;
 			// 工作区里是不是上一版的改动（驳回、取消后重试时为 true；新任务和“从头重来”为 false）
 			let hasPrevWork = true;
+			// 任务池里刚派出的活（还没定基准提交）：先准备隔间（第 3a 步）。准备不好时活已经放回任务池、告诉了组长
+			let cubicle: CubiclePrep | null = null;
+			if (pooledItem(t) && !t.base_sha) {
+				cubicle = await prepareCubicle(this, t);
+				if (!cubicle) return;
+				t = store.getTask(t.id)!;
+			}
+			// 工作组的活只在组员自己的隔间里做（建组时建好）；隔间不在了不能另开工作区，交给组长
+			if (t.team_id && (!t.worktree || !t.base_sha || !fs.existsSync(t.worktree))) {
+				return fail(`这件工作组的活的隔间不在了（${t.worktree ?? '没有记录'}），没有另开工作区，交给组长决定`);
+			}
 			if (!t.worktree || !t.base_sha || !fs.existsSync(t.worktree)) {
 				const newDir = path.join(wp.worktrees, `${t.project}-${t.id}-${timestampSlug()}`);
 				if (t.base_sha && t.branch && (await branchExists(cfg.git, project.repo, t.branch))) {
@@ -279,6 +461,14 @@ export class Runner {
 			// 新副本里没有 node_modules 之类没进 git 的东西：先跑项目的准备命令（每个副本成功跑过一次就不再跑）
 			const prep = await this.prepare(t, project, t.worktree!);
 			if (prep) return fail(prep);
+			// 第 5b 步挑错（正确性 1）：调度器退出时这件任务池里的活还在开工前的准备（准备隔间、跑准备命令，这几步不看中止信号），
+			// AI 还没开工：不当成“打断了一轮”（不写“接着做”的说明、不提交 [未完成]），放回队列，重启后直接开工
+			if (signal.aborted && this.stopping && pooledItem(t) && store.getTask(t.id)?.status === 'running') return shutdownBeforeStart(this, t);
+			// 工作组的活：把组员工具放进工作区、记下这一轮开始（中转按这个时间段收它的信）；准备不好就不开这一轮
+			if (t.team_id) {
+				const why = this.team.beforeRun(t);
+				if (why) return fail(why);
+			}
 
 			const n = t.attempts + 1;
 			const stage = t.stage_attempts + 1;
@@ -288,8 +478,22 @@ export class Runner {
 			const attemptId = store.addAttempt(t.id, n, adapter.name, logFile, paid);
 			// 人的驳回意见优先：它说明的是“验收通过了但人不满意”，和自动验收失败的重试是两回事
 			// 换了 AI（或会话接不上）时，新会话看不到之前的对话：把上一轮的汇报、前面几项子任务的情况一起交给它
+			// 任务池里的活（第 3a 步）：开工用“接活”的说明（第一件 / 同一会话的下一件 / 换了新会话的接班版），自带组规或提醒
+			const itemStart = wantsItemPrompt(t);
 			let prompt =
-				t.kind === 'plan'
+				t.feedback && isRestartBy(t.feedback_by)
+					? restartPrompt(t, project, protectedGlobs, Boolean(t.session_id))
+					: t.feedback && t.feedback_by === STOP_BY
+					? stopPrompt(t, project, protectedGlobs, Boolean(t.session_id))
+					: t.feedback && t.feedback_by === MERGE_BY
+					? conflictPrompt(t, project, protectedGlobs, Boolean(t.session_id))
+					: t.feedback && t.feedback_by === RESUME_BY
+					? resumePrompt(t, project, protectedGlobs, Boolean(t.session_id))
+					: t.feedback && t.feedback_by === AUDIT_BY
+					? auditPrompt(t.feedback, Boolean(t.session_id), t.kind === 'plan' ? planPrompt(t, project, protectedGlobs, { agents: enabledAgents(cfg), feedback: null, prevPlan: null, problem: t.last_report }) : firstPrompt(t, project, protectedGlobs))
+					: itemStart
+					? itemPrompt(this, t, project, protectedGlobs, cubicle)
+					: t.kind === 'plan'
 					? planPrompt(t, project, protectedGlobs, { agents: enabledAgents(cfg), feedback: t.feedback, prevPlan: t.feedback ? t.plan_json : null, problem: t.last_report })
 					: t.feedback
 						? feedbackPrompt(t, project, protectedGlobs, { feedback: t.feedback, sameSession: Boolean(t.session_id), hasPrevWork, prevAgent: t.handoff_from, prevReport: lastReport(store, t.id), by: t.feedback_by })
@@ -299,10 +503,29 @@ export class Runner {
 								? escalationPrompt(t, project, protectedGlobs, t.handoff_from, t.last_report, lastReport(store, t.id, t.handoff_from))
 								: firstPrompt(t, project, protectedGlobs);
 			if (t.kind !== 'plan' && !t.session_id && t.depends_on.length) prompt += dependencyNotes(await this.dependencyInfo(t, project.repo));
-			this.log(`#${t.id} 第 ${n} 轮开始（${adapter.name} 第 ${stage}/${t.max_attempts} 轮）：${t.title}`);
+			// 工作组的活：这个会话第一次时附完整组规（第 17 节），之后每轮只附一行提醒
+			if (t.team_id && !itemStart) prompt += t.session_id ? teamReminder() : `\n\n${this.memberRulesFor(t)}`;
+			// 第 5d 步（用户 15:4x 定：普通任务也有两个开关）：开了的，新会话开头写清能用哪些联网 / 本机工具（同一会话已经说过）
+			// 12-06：自带生图的几家（Codex、Gemini）两个开关都关着也要写，说明生图可以用、要在汇报里写明
+			if (!t.team_id && !t.session_id && (t.net_read || t.local_tools || BUILTIN_IMAGE.has(adapter.name))) prompt += `\n\n${switchNotes({ ...switchesOf(t), agent: adapter.name, tools: localToolGrants(cfg) }, 'task')}`;
+			// 第 5d 步（D.5）：放行 / 不行的说明。原来有别的意见（驳回、复核、冲突、叫停）的不占用它，说明拼在最前面
+			const release = releaseNoteFor(store, t.id);
+			const delivered = Boolean(release);
+			if (release?.release_note && t.feedback_by !== AUDIT_BY) prompt = `${release.release_note}\n\n---\n\n${prompt}`;
+			// 这一轮有效的放行（只管一次、只在放行后的下一轮有效）
+			const approved = approvedFor(store, t.id, attemptId);
+			this.log(`#${t.id} 第 ${n} 轮开始（${adapter.name} 第 ${stage}/${t.max_attempts} 轮${modelText(t)}）：${t.title}`);
 			const startHead = t.feedback ? await headSha(cfg.git, t.worktree!) : null;
 
-			const r = await adapter.run({
+			// 工作组的活：记下这一轮 AI 的进程号（调度器崩溃重启时，它还活着就不自动接着做）
+			const unwatch = t.team_id ? watchSpawns(t.worktree!, (pid) => this.team.noteAgentPid(t, pid)) : null;
+			// 第 5c 步（冒烟 K10）：这一轮开工的时间（被中止后只清扫这之后起的残留进程）
+			const roundStart = Date.now();
+			// 第 5d 步（H.4）：两个开关。工作组跟组走，普通任务跟任务走；这家做不到的不交给它（审计仍按开关本身）
+			const grants = grantsFor(cfg, switchesOf(t.team_id ? getTeam(store, t.team_id) : t), adapter.name);
+			let r: AgentRunResult;
+			try {
+				r = await adapter.run({
 				taskId: t.id,
 				worktree: t.worktree!,
 				prompt,
@@ -314,15 +537,42 @@ export class Runner {
 					worktree: t.worktree!,
 					sensitive: sensitiveDirs(cfg),
 					allowedRead: [t.dsh_home ?? '', ...(this.opts.allowedRead ?? [])].filter(Boolean),
-					readOnly: project.readRoots ?? [],
+					// 工作组的活：加上你批准过的“读项目外的目录”（座位的 read_roots；每一轮按同样的规则重查，被换成联接、指到凭据目录的去掉）
+					readOnly: [...(project.readRoots ?? []), ...(t.member_id ? safeReadRoots(cfg, getMember(store, t.member_id)?.read_roots ?? []) : [])],
+					// 第 5d 步：谁在跑（越界只提醒、高危停下等放行）、这一轮有效的放行、本机端口黑名单、写进去等于多拿权限的位置
+					...this.auditExtra(t.team_id ? 'member' : 'task', t.worktree!, t.team_id ? (getTeam(store, t.team_id)?.dir ?? undefined) : undefined),
+					approved,
+					net: grants.auditNet,
+					localTools: grants.auditLocal,
 				},
-				allowCommands: [...project.gates.map((g) => g.cmd), project.selfCheck ?? ''].filter(Boolean),
+				web: grants.web,
+				localTools: grants.localTools,
+				...(grants.mcpDir ? { mcpDir: grants.mcpDir } : {}),
+				// 工作组的活另外放行组员工具 node .hive/hive.mjs（Claude 的 allowedTools、agy 的白名单都按这个生成）
+				allowCommands: [...project.gates.map((g) => g.cmd), project.selfCheck ?? '', ...(t.team_id ? HIVE_COMMANDS : []), ...approvedCommands(store, approved)].filter(Boolean),
 				paid,
 				subagents: subagentLimit(t, adapter.name),
 				signal,
-				onAudit: (v, tool) => store.addEvent(t.id, attemptId, v.level === 'warn' ? 'warn' : 'error', `audit:${v.level}`, `${tool}：${v.reason}`),
+				onAudit: auditSink(store, this.recordBase(t, attemptId, adapter.name, t.team_id ? 'member' : 'task'), () => new Date().toISOString()),
 				onUsage: liveUsageWriter(store, attemptId),
+				// 任务单独选的模型 / 强度（null = 用设置里的）。只有这里传：判断难度、复核（runAux）跑的是别家，不能用这个任务的模型
+				model: t.model,
+				effort: t.effort,
 			});
+			} catch (e) {
+				// 第 5d 步挑错（正确性 2）：适配器出错、AI 没跑起来：这一轮领走的放行还回去（不然它既不算用掉、也领不到了）
+				unclaimApproved(store, t.id, attemptId, new Date().toISOString());
+				throw e;
+			} finally {
+				unwatch?.();
+				if (t.team_id) this.team.afterRun(t);
+			}
+			// 放行说明已经交给 AI 了；交给过的 AUDIT_BY 意见清掉（之后自动重试不再重复说“原样再运行一次”，那时放行已经作废）。
+			// 第 5d 步挑错（正确性 2）：AI 根本没跑起来（会话接不上、环境问题、额度……）不算交出去：说明、意见、放行都留给下一轮
+			const notRun = aiDidNotRun(r);
+			if (delivered && !notRun) markDelivered(store, t.id, new Date().toISOString());
+			if (t.feedback_by === AUDIT_BY && !notRun) store.updateTask(t.id, { feedback: null, feedback_by: null });
+			await this.sweepAfterStop(t.id, t.worktree, r, signal, roundStart);
 			store.finishAttempt(attemptId, {
 				outcome: r.outcome,
 				errorCode: r.errorCode,
@@ -333,26 +583,65 @@ export class Runner {
 				costUsd: r.costUsd ?? null,
 				finalText: r.finalText,
 			});
+			// 第 5 步：工作组的活这一轮的花费入库了，马上重新算预算（不等下一次扫描，免得这一刻又领走一件新活）
+			if (t.team_id) this.team.afterSpend(t.team_id);
 			if (r.sessionId) store.updateTask(t.id, { session_id: r.sessionId });
+			// 任务池里的活：会话记在座位上，下一件接着用（同一个组员持续接活）。
+			// 这一轮期间组长 member renew / 换了模型（座位的连续件数被清成 0）：不写回，下一件真的换新会话（第 3b 步挑错）
+			if (r.sessionId && pooledItem(t) && t.member_id && (getMember(store, t.member_id)?.streak ?? 0) > 0) updateMember(store, t.member_id, { session_id: r.sessionId });
 			if (r.quota) store.setAgentQuota(adapter.name, r.quota);
 			if (r.paid) store.setAgentPaid(adapter.name, r.paid);
 			if (r.subagents) {
 				const detail = r.subagents.lines.join('\n');
 				store.addEvent(t.id, attemptId, 'info', 'subagents', r.subagents.count ? `本轮派了 ${r.subagents.count} 个子代理（用量已计入）：\n${detail}` : `本轮允许子代理，但 ${adapter.name} 没有派`);
 			}
+			// 第 5d 步：这一轮结束，没用上的放行作废；越界记录做事后核对（这一轮里那些路径有没有被改过）
+			{
+				const nowIso = new Date().toISOString();
+				if (notRun) unclaimApproved(store, t.id, attemptId, nowIso);
+				else expireUnused(store, t.id, attemptId, nowIso);
+				postCheck(store, attemptId, roundStart, nowIso);
+			}
+			// 第 5d 步（D.0）：这一轮有命令停下等放行：在进入下面任何分支之前先处理（不管 outcome 是 killed、cancelled 还是 timeout），
+			// 不加 attempts、不加 stage_attempts（和“审计终止不算一轮”一致）
+			if (this.holdAfterRun(t, r, attemptId, adapter.name)) return;
+			// 第 5d 步挑错（正确性 3）：没按等放行收场的，这一轮里剩下的 pending 一律关掉（不然下次重启会被当成“上次没收场”）
+			closePendingOfAttempt(store, attemptId, new Date().toISOString());
 
+			// 组长叫停了这一轮（stop 带新说明，第 12.1 节）：不管这一轮是被中止的还是刚好做完，都按新说明返工（同一会话、改动保留）
+			if (t.team_id && store.getTask(t.id)?.stop_note && applyStop(this, t)) return;
+			// 工作组的活被组长取消：状态和原因已经写好了（隔间由调度器另存后清理），不覆盖
+			if (r.outcome === 'cancelled' && t.team_id && store.getTask(t.id)?.status === 'cancelled') return;
+			// 第 5b 步（冒烟 K1）：调度器退出时中止的任务池里的活：不标“已取消”，半成品提交到这件活的分支、放回任务池给原座位，重启后接着做。
+			// 普通任务照旧标“已取消”
+			if (r.outcome === 'cancelled' && this.stopping && pooledItem(t) && store.getTask(t.id)?.status === 'running') return shutdownStop(this, store.getTask(t.id)!);
 			if (r.outcome === 'cancelled') return fail('已取消', 'cancelled');
 			if (r.outcome === 'killed') {
-				const why = r.violations.filter((v) => v.level === 'block' || v.level === 'escalation').map((v) => v.reason);
+				// 只收真的要终止的结论（stop，或者没贴动作的旧结论 block / escalation，C9）；只提醒的越界不写进原因
+				const why = r.violations.filter((v) => (v.action ? v.action === 'stop' : v.level === 'block' || v.level === 'escalation')).map((v) => v.reason);
 				return fail(`审计终止：${why.join('；')}`);
+			}
+			// 任务池里的活做到一半额度用完 / 被限流（第 22A.4 节）：那家照常暂停；半成品存到这件活的分支，活放回任务池等组长改派
+			if (r.outcome === 'error' && (r.errorCode === 'QUOTA_EXHAUSTED' || r.errorCode === 'RATE_LIMITED') && pooledItem(t)) {
+				const until = this.quotaUntil(adapter.name, r);
+				store.pauseAgent(adapter.name, until, r.errorMessage ?? (r.errorCode === 'RATE_LIMITED' ? '被限流' : '额度用完'));
+				return quotaStop(this, store.getTask(t.id)!, adapter.name, r, until);
 			}
 			if (r.outcome === 'error' && r.errorCode === 'QUOTA_EXHAUSTED') return this.handleQuota(t, adapter.name, r);
 			if (r.outcome === 'error' && r.errorCode === 'MODEL_UNAVAILABLE') {
+				// 分清是这个任务单独选的模型 / 强度，还是设置里的模型：改的地方不一样。
+				// 只单独选了强度时也算任务这边的（可能是设置里的模型不支持这档强度）
+				if (t.model || t.effort) {
+					const picked = [t.model && `模型 ${t.model}`, t.effort && `强度 ${t.effort}`].filter(Boolean).join('、');
+					return fail(`这个任务单独选的${picked} 在 ${adapter.name} 不可用（可能写错、已改名或下线）。可以在任务详情里点“改回默认模型再重试”，或用命令行 retry ${t.id} --model 新模型名（--model default 改回跟设置一样）：${r.errorMessage ?? ''}`);
+				}
 				return fail(`${adapter.name} 设置的模型不可用（可能已改名或下线），请在“设置”里换一个模型后点重试：${r.errorMessage ?? ''}`);
 			}
 			if (r.outcome === 'error' && r.errorCode === 'SESSION_INVALID' && t.session_id) {
 				// 会话接不上（例如工作目录变了）：丢掉旧会话，换新会话重来，不算 AI 的失败
 				store.updateTask(t.id, { session_id: null, status: 'queued', reason: `${adapter.name} 的旧会话接不上，换新会话重试` });
+				// 座位上记的也是这个会话：一起清掉，这一件算新会话的第 1 件
+				if (pooledItem(t) && t.member_id) updateMember(store, t.member_id, { session_id: null, streak: 1 });
 				store.addEvent(t.id, attemptId, 'warn', 'session', `旧会话无法继续，改用新会话：${r.errorMessage ?? ''}`);
 				return;
 			}
@@ -370,7 +659,12 @@ export class Runner {
 					return;
 				}
 				// 保留失败现场：接手的代理或人可以在此基础上继续
-				await commitAll(cfg.git, t.worktree!, `[${adapter.name}][未通过] #${t.id} ${t.title}`, `${adapter.name} worker`);
+				await commitAll(cfg.git, t.worktree!, `[${adapter.name}][未通过] #${t.id} ${t.title}`, `${adapter.name} worker`, teamExclude(t));
+				// 工作组的活不交给别家（会清掉组员的会话、搬出隔间），用完轮数交给组长决定
+				if (t.team_id) {
+					store.updateTask(t.id, { last_report: text });
+					return fail(`${adapter.name} ${stage} 轮未通过验收（工作组的活不自动交给别家），交给组长决定`);
+				}
 				const next = this.nextAgent(adapter.name, t);
 				if (next) {
 					store.updateTask(t.id, {
@@ -381,9 +675,11 @@ export class Runner {
 						handoff_from: adapter.name,
 						last_report: text,
 						status: 'queued',
+						model: null,
+						effort: null,
 						reason: `${adapter.name} ${stage} 轮未通过，已升级给 ${next}`,
 					});
-					store.addEvent(t.id, attemptId, 'warn', 'escalate', `${adapter.name} 用完 ${stage} 轮仍未通过，升级给 ${next}`);
+					store.addEvent(t.id, attemptId, 'warn', 'escalate', `${adapter.name} 用完 ${stage} 轮仍未通过，升级给 ${next}${modelDropNote(t, next)}`);
 					this.log(`#${t.id} 升级：${adapter.name} → ${next}`);
 					return;
 				}
@@ -410,8 +706,11 @@ export class Runner {
 				return this.finishPlan(t, project.repo, attemptId, r.finalText, roundFailed);
 			}
 
-			// 按驳回意见修改的一轮必须真的改了东西，否则等于原样交回
-			if (t.feedback && startHead && !(await changedSince(cfg.git, t.worktree!, startHead))) {
+			// 按驳回意见修改的一轮必须真的改了东西，否则等于原样交回（纯“重启后接着做”的一轮除外：改动是上一轮留下的）
+			// 解决合并冲突 / 组长让接着做的一轮也不强制：冲突合进来本身就是改动；接着做时上一次的改动可能已经够了
+			// 第 5d 步：放行说明交给 AI 的一轮也不强制（放行后可能只需要把那条命令跑完）
+			const noChangeOk = t.feedback_by === RESTART_BY || baseBy(t.feedback_by) === MERGE_BY || baseBy(t.feedback_by) === RESUME_BY || baseBy(t.feedback_by) === STOP_BY || t.feedback_by === AUDIT_BY || delivered;
+			if (t.feedback && !noChangeOk && startHead && !(await changedSince(cfg.git, t.worktree!, startHead, teamExclude(t)))) {
 				store.updateTask(t.id, { attempts: n, stage_attempts: stage, status: 'gating' });
 				return roundFailed('✘ 按你的意见修改的这一轮没有产生任何新改动');
 			}
@@ -419,6 +718,8 @@ export class Runner {
 			// 意见已经交给 AI 并完成了一轮，清掉，免得之后的自动重试重复提起
 			store.updateTask(t.id, { attempts: n, stage_attempts: stage, status: 'gating', feedback: null, feedback_by: null });
 
+			// 工作组的活：重读（这一轮中途批准扩大的 allow、受保护例外要生效），再做额外检查（挪走个人日志、冲突标记、改了别人认领的）
+			const team = t.team_id ? await teamPreGate(cfg, store, (t = store.getTask(t.id)!), new Date().toISOString()) : null;
 			const report = await runGates({
 				git: cfg.git,
 				worktree: t.worktree!,
@@ -430,11 +731,17 @@ export class Runner {
 				maxLines: project.maxLinesChanged ?? 2000,
 				commands: project.gates,
 				cargoTarget: wp.cargoTarget,
+				exclude: teamExclude(t),
+				exempt: t.team_id ? t.exempt : undefined,
+				extra: team?.extra,
+				extraWarnings: team?.warnings,
 			});
 			store.setGateReport(attemptId, JSON.stringify(report));
 			const text = formatReport(report);
 
 			if (store.getTask(t.id)?.status === 'cancelled') return;
+			// 验收期间组长叫停了：不提交，按新说明返工
+			if (t.team_id && applyStop(this, t)) return;
 			if (report.ok) return this.gatesPassed(t, adapter.name, attemptId, report, text);
 			if (report.needsHuman) {
 				// 守卫说要人看（例如真实数据目录被改了）：不交回 AI——它会乱认错、乱改，也不算它的轮次用完。
@@ -449,6 +756,25 @@ export class Runner {
 		}
 	}
 
+	// 组员版组规（第 17.1 节）用到的座位情况
+	memberRulesFor(t: Task): string {
+		const { cfg, store } = this.opts;
+		const seat = t.member_id ? getMember(store, t.member_id) : null;
+		const all = t.team_id ? membersOf(store, t.team_id) : [];
+		const lead = all.find((m) => m.role === 'leader');
+		return memberRules({
+			teamId: t.team_id ?? 0,
+			seat: seat?.idx,
+			agent: seat?.agent ?? t.agent,
+			model: seat?.model ?? t.model,
+			leader: lead ? seatLabel(lead) : '组长',
+			others: all.filter((m) => m.role === 'member' && m.id !== seat?.id).map((m) => `${seatLabel(m)}${m.model ? `，${m.model}` : ''}`),
+			waitSec: askWaitFor(cfg, seat?.agent ?? t.agent),
+			// 第 5d 步（I 节）：按组的开关 + 这家的能力写“联网查资料 / 本机工具”那段
+			switches: switchNotes({ ...switchesOf(t.team_id ? getTeam(store, t.team_id) : null), agent: seat?.agent ?? t.agent, tools: localToolGrants(cfg) }, 'member'),
+		});
+	}
+
 	// 跑项目的准备命令；失败返回给人看的原因（算环境问题，不扣 AI 的轮数），成功返回 null
 	async prepare(t: Task, project: ProjectConfig, dir: string): Promise<string | null> {
 		const { cfg, store } = this.opts;
@@ -461,7 +787,8 @@ export class Runner {
 		const report = formatReport({ ok: false, changed: [], lines: 0, results, warnings: [] });
 		const secs = Math.round((Date.now() - started) / 1000);
 		if (results.every((r) => r.ok)) {
-			fs.writeFileSync(marker, new Date().toISOString());
+			// 记下依赖文件的指纹：工作组的隔间更新到别人合进来的新代码后，依赖文件变了就重跑（src/team/pool.ts recheckSetup）
+			fs.writeFileSync(marker, `${new Date().toISOString()}\ndeps=${await depsFingerprint(cfg.git, dir)}\n`);
 			store.addEvent(t.id, null, 'info', 'setup', `准备命令完成（${secs} 秒）`);
 			return null;
 		}
@@ -481,7 +808,23 @@ export class Runner {
 	// 验收通过：提交，按需要进入复核，否则交给你验收。attemptId 为 null 表示不是 AI 的一轮（regate）
 	async gatesPassed(t: Task, worker: string, attemptId: number | null, report: GateReport, text: string): Promise<void> {
 		const { cfg, store } = this.opts;
-		const sha = await commitAll(cfg.git, t.worktree!, `[${worker}] #${t.id} ${t.title}`, `${worker} worker`);
+		// 组长叫停了（regate 这类不经过 AI 的路径也要看）：不提交，按新说明返工
+		if (t.team_id && t.kind !== 'team-lead' && applyStop(this, t)) return;
+		// 工作组的活：隔间必须还在这件活的分支上才提交（被别的操作切走了的话，提交会落到别处，之后合并时这件活看起来“没有改动”，成果就悄悄丢了）
+		if (t.team_id && t.kind !== 'team-lead' && t.branch) {
+			const cur = (await run(cfg.git, ['-C', t.worktree!, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {})).stdout.trim();
+			if (cur !== t.branch) {
+				const why = `验收通过了，但隔间现在不在这件活的分支上（应该是 ${t.branch}，实际是 ${cur || '分离 HEAD'}），可能被别的操作切走了。为了不把改动提交到别处，没有提交，停下交给组长`;
+				store.updateTask(t.id, { last_report: text });
+				store.addEvent(t.id, attemptId, 'warn', 'team', why);
+				if (pooledItem(t)) return itemStopped(this, store.getTask(t.id)!, why);
+				store.updateTask(t.id, { status: 'needs_human', reason: why });
+				return;
+			}
+		}
+		const sha = await commitAll(cfg.git, t.worktree!, `[${worker}] #${t.id} ${t.title}`, `${worker} worker`, teamExclude(t));
+		// 提交期间（git 要花点时间）组长取消 / 叫停了：以组长为准，不往下走（第 3b 步挑错：原来会被“做完了”盖掉）
+		if (t.team_id && t.kind !== 'team-lead' && this.teamItemInterrupted(t)) return;
 		const warn = report.warnings.length ? `通过，但有 ${report.warnings.length} 处可疑改动需要你重点看` : null;
 		store.updateTask(t.id, { last_report: text, reason: warn });
 		store.addEvent(t.id, attemptId, 'info', 'gates-ok', `${worker} 验收通过，已提交 ${sha?.slice(0, 8) ?? '（无改动）'}`);
@@ -507,7 +850,11 @@ export class Runner {
 		if (!project) throw new Error(`未知项目 ${t.project}`);
 		if (!t.worktree || !t.base_sha || !fs.existsSync(t.worktree)) throw new Error('工作区已经不在了，不能只重跑验收；请用 retry');
 		store.addEvent(t.id, null, 'info', 'regate', '你要求重新验收（只跑检查，不交给 AI）');
+		closeRecord(store, t.id, '你点了重新验收，这条命令没被放行', new Date().toISOString());
 		this.log(`#${t.id} 重新验收`);
+		// 工作组的活：和正常一轮一样先做额外检查（冲突标记、受保护文件、删除、锁文件、认领），并带上批准过的例外。
+		// 第 3a 步起任务池的活通过后会直接合进工作组分支，少了这些检查会把带冲突标记的文件合进去（挑错-合并安全第 1 条）
+		const team = t.team_id ? await teamPreGate(cfg, store, t, new Date().toISOString()) : null;
 		const report = await runGates({
 			git: cfg.git,
 			worktree: t.worktree,
@@ -519,6 +866,10 @@ export class Runner {
 			maxLines: project.maxLinesChanged ?? 2000,
 			commands: project.gates,
 			cargoTarget: workPaths(cfg).cargoTarget,
+			exclude: teamExclude(t),
+			exempt: t.team_id ? t.exempt : undefined,
+			extra: team?.extra,
+			extraWarnings: team?.warnings,
 		});
 		const text = formatReport(report);
 		// 跑验收期间你可能已经在别处 retry / cancel 了：以那边为准
@@ -537,14 +888,94 @@ export class Runner {
 	// 最终进入“待你验收”；子任务开了自动合并就接着合并
 	async finishPassed(t: Task, warn: string | null, opts: { noAutoMerge?: boolean } = {}): Promise<void> {
 		const { cfg, store } = this.opts;
+		// 工作组的活：前面 await 期间组长取消 / 叫停了就不改成“做完了”（不然取消掉的活照样合进工作组分支）
+		if (t.team_id && t.kind !== 'team-lead' && this.teamItemInterrupted(t)) return;
 		store.updateTask(t.id, { status: 'passed', reason: warn });
 		store.addEvent(t.id, null, 'info', 'passed', `等待你验收${warn ? `（${warn}）` : ''}`);
 		this.log(`#${t.id} 等待你验收${warn ? `：${warn}` : ''}`);
-		if (t.auto_merge && !opts.noAutoMerge) {
+		// 任务池里的活（第 3a 步）：合进工作组分支（不碰项目主干），座位空出来接下一件；复核没放行的停下交给组长
+		if (pooledItem(t)) {
+			if (opts.noAutoMerge) return itemStopped(this, store.getTask(t.id)!, warn ?? '复核没有放行');
+			return itemPassed(this, store.getTask(t.id)!);
+		}
+		// 别的工作组的活（第 2b 步那种手动指到隔间的）不合进项目主干，停在“待验收”
+		if (t.auto_merge && !opts.noAutoMerge && !t.team_id) {
 			// 同样先在副本里合并复检，失败就留在“待你验收”并写明原因
 			const m = await mergeTask(cfg, store, t.id).catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }));
-			this.log(`#${t.id} 自动合并：${m.message}`);
+			// 第 5d 步：这件活有越界提醒的，合并通知里提一句（合并照常进行，越界只是提醒）
+			const notes = newNotesCount(store, t.id);
+			const noteText = notes ? `（这件活有 ${notes} 条越界提醒，在任务详情里看一眼）` : '';
+			this.log(`#${t.id} 自动合并：${m.message}${noteText}`);
+			if (notes) store.addEvent(t.id, null, 'warn', 'audit:merge', `自动合并时这件活还有 ${notes} 条越界提醒没看`);
 		}
+	}
+
+	// ---------- 第 5d 步：审计分级与放行 ----------
+
+	// 这一轮审计上下文里新加的几项（设计 A.3、G.1、G.3）
+	auditExtra(role: 'task' | 'member' | 'leader' | 'aux', worktree: string, teamDir?: string) {
+		const { cfg } = this.opts;
+		return {
+			role,
+			selfPorts: [...new Set([cfg.dashboard?.port, ...DISPATCHER_PORTS].filter((x): x is number => Number.isInteger(x)))],
+			localDenyPorts: localDenyPortsOf(cfg),
+			protectedWrite: protectedWriteDirs(cfg, { worktree, teamDir, ownDir: teamDir ? worktree : undefined, projects: Object.values(cfg.projects).map((p) => p.repo) }),
+		};
+	}
+
+	recordBase(t: Task, attemptId: number | null, agent: string, role: RecordBase['role']): RecordBase {
+		return { taskId: t.id, attemptId, teamId: t.team_id, memberId: t.member_id, role, agent };
+	}
+
+	// D.0：这一轮有命令停下等放行 → 按身份停下，返回 true（这一轮不再往下走）
+	holdAfterRun(t: Task, r: AgentRunResult, attemptId: number, agent: string): boolean {
+		const { store } = this.opts;
+		const at = new Date().toISOString();
+		const rec = takeHold(store, this.recordBase(t, attemptId, agent, t.team_id ? 'member' : 'task'), r.violations, at);
+		if (!rec) return false;
+		// 组长叫停（或预算 120% 叫停）同时到了：叫停说明转成返工意见，但不改状态（放行后按叫停说明 + 放行说明接着做）
+		const cur = store.getTask(t.id);
+		if (cur?.stop_note && t.team_id && cur.status !== 'cancelled') absorbStopNote(this, cur);
+		applyHold(this, rec);
+		return true;
+	}
+
+	// 你在面板上放行（普通任务、组长、组员的记录都走这里；组员的另外告诉组长）。返回给人看的一句话；不对就抛错
+	auditAllow(recId: number, note = ''): string {
+		return this.auditDecide(recId, 'allow', note);
+	}
+
+	auditDeny(recId: number, note = '', o: { resume?: boolean } = {}): string {
+		return this.auditDecide(recId, 'deny', note, o.resume);
+	}
+
+	auditDecide(recId: number, kind: 'allow' | 'deny', note: string, resume?: boolean): string {
+		const { store } = this.opts;
+		const at = new Date().toISOString();
+		const out = tx(store, () => {
+			const rec = getRecord(store, recId);
+			if (!rec || rec.state !== 'waiting') throw new Error(`A${recId} 现在不在等放行（可能已经处理过，或者任务走了别的出口）`);
+			if (kind === 'allow' && !rec.approvable) throw new Error(`A${recId} 不能放行（付费生图、agy 自动放行模式，或者命令太长看不全），只能点“不行”`);
+			if (rec.role === 'leader') return kind === 'allow' ? userLeaderAllow(store, rec, note, at) : userLeaderDeny(store, rec, note, Boolean(resume), at);
+			const t = store.getTask(rec.task_id);
+			if (!t || t.status !== 'needs_human') throw new Error(`A${recId} 对应的任务现在不是“需要你处理”，不能再放行`);
+			if (kind === 'allow') approve(store, rec.id, 'user', note, at);
+			else deny(store, rec.id, 'user', note, at);
+			const fresh = getRecord(store, rec.id) as AuditRecord;
+			const fb = t.feedback ? {} : { feedback: fresh.release_note, feedback_by: AUDIT_BY };
+			if (rec.role === 'member') return userMemberDecide(store, fresh, t, kind, note, fb, at);
+			if (kind === 'allow') {
+				store.updateTask(t.id, { ...fb, status: 'queued', reason: `你放行了 A${rec.id}，接着做` });
+				store.addEvent(t.id, null, 'info', 'audit:allow', `你放行了 A${rec.id}（它想${rec.plain}）${note ? `：${note}` : ''}`);
+				return `已放行 A${rec.id}，#${t.id} 用同一个会话接着做`;
+			}
+			store.updateTask(t.id, { ...fb, reason: `你没有放行：它想${rec.plain}（A${rec.id}）。可以点“在原基础上重试”让它换个做法，或放弃` });
+			store.addEvent(t.id, null, 'info', 'audit:deny', `你没有放行 A${rec.id}（它想${rec.plain}）${note ? `：${note}` : ''}`);
+			return `没有放行 A${rec.id}，#${t.id} 留在“需要你处理”`;
+		});
+		this.log(out);
+		this.tick();
+		return out;
 	}
 
 	// 判断难度、复核共用：开一轮、记用量，返回结果
@@ -557,6 +988,7 @@ export class Runner {
 		const paid = this.opts.paidMode?.(adapter.name) ?? false;
 		const attemptId = store.addAttempt(t.id, t.attempts + 1, adapter.name, logFile, paid);
 		const home = t.dsh_home ?? path.join(wp.dshHome, `task-${t.id}`);
+		const roundStart = Date.now();
 		const r = await adapter.run({
 			taskId: t.id,
 			worktree,
@@ -565,14 +997,17 @@ export class Runner {
 			home,
 			logFile,
 			timeoutMs: Math.min(agentLimits(cfg, adapter.name).timeoutMinutes, 20) * 60_000,
-			audit: { worktree, sensitive: sensitiveDirs(cfg), allowedRead: [home, ...(this.opts.allowedRead ?? [])], readOnly: project?.readRoots ?? [] },
+			// 第 5d 步：辅助运行（判断难度、复核）一次性、不续聊，越界只提醒、高危照旧终止（role: 'aux'）
+			audit: { worktree, sensitive: sensitiveDirs(cfg), allowedRead: [home, ...(this.opts.allowedRead ?? [])], readOnly: project?.readRoots ?? [], ...this.auditExtra('aux', worktree) },
 			allowCommands: project ? [...project.gates.map((g) => g.cmd), project.selfCheck ?? ''].filter(Boolean) : [],
 			paid,
 			subagents: 0,
 			signal,
-			onAudit: (v, tool) => store.addEvent(t.id, attemptId, v.level === 'warn' ? 'warn' : 'error', `audit:${v.level}`, `${tool}：${v.reason}`),
+			onAudit: auditSink(store, this.recordBase(t, attemptId, adapter.name, 'aux'), () => new Date().toISOString()),
 			onUsage: liveUsageWriter(store, attemptId),
 		});
+		await this.sweepAfterStop(t.id, worktree, r, signal, roundStart);
+		postCheck(store, attemptId, roundStart, new Date().toISOString());
 		store.finishAttempt(attemptId, {
 			outcome: r.outcome,
 			errorCode: r.errorCode,
@@ -583,6 +1018,8 @@ export class Runner {
 			costUsd: r.costUsd ?? null,
 			finalText: r.finalText,
 		});
+		// 复核工作组的活也算这个组的花费（第 5 步）
+		if (t.team_id) this.team.afterSpend(t.team_id);
 		if (r.quota) store.setAgentQuota(adapter.name, r.quota);
 		if (r.paid) store.setAgentPaid(adapter.name, r.paid);
 		return { r, attemptId };
@@ -594,6 +1031,18 @@ export class Runner {
 		const until = r.resetAt && r.resetAt > new Date().toISOString() ? r.resetAt : new Date(Date.now() + minutes * 60_000).toISOString();
 		this.opts.store.pauseAgent(agent, until, r.errorMessage ?? '额度用完');
 		this.opts.store.addEvent(null, null, 'warn', 'quota', `${agent} 额度用完，暂停到 ${new Date(until).toLocaleString()}`);
+	}
+
+	// 不属于某一件活的后台工作（工作组合主干、退回、取消后清理隔间）：用负数编号放进 active（drain / stop 会等它）。
+	// 同一个编号已经在跑就不再开，返回 false
+	launchJob(key: number, job: () => Promise<void>): boolean {
+		if (this.active.has(key)) return false;
+		const abort = new AbortController();
+		const done = job()
+			.catch((e: unknown) => this.log(`后台工作出错：${e instanceof Error ? e.message : String(e)}`))
+			.finally(() => this.active.delete(key));
+		this.active.set(key, { agent: 'none', abort, done });
+		return true;
 	}
 
 	launch(t: Task, agent: string, job: (signal: AbortSignal) => Promise<void>): void {
@@ -637,7 +1086,8 @@ export class Runner {
 		const { cfg, store } = this.opts;
 		const project = cfg.projects[t.project];
 		const assign = (agent: string, reason: string, triage: object | null) => {
-			store.updateTask(t.id, { agent, status: 'queued', max_attempts: agentLimits(cfg, agent).maxAttempts, reason, triage: triage ? JSON.stringify(triage) : null });
+			// “自动”的任务不许单独选模型，这里照样清一次，保证交出去的任务用的是那家的默认设置
+			store.updateTask(t.id, { agent, status: 'queued', max_attempts: agentLimits(cfg, agent).maxAttempts, reason, triage: triage ? JSON.stringify(triage) : null, model: null, effort: null });
 			store.addEvent(t.id, null, 'info', 'triage', reason);
 			this.log(`#${t.id} ${reason}`);
 		};
@@ -688,10 +1138,19 @@ export class Runner {
 		return this.reviewers(worker).length > 0;
 	}
 
+	// 工作组的活在提交 / 复核期间被组长取消了（返回 true，不再往下走）或叫停了（改回排队按新说明返工，返回 true）
+	teamItemInterrupted(t: Task): boolean {
+		const cur = this.opts.store.getTask(t.id);
+		if (!cur || cur.status === 'cancelled') return true;
+		return Boolean(cur.stop_note) && applyStop(this, cur);
+	}
+
 	startReviews(): void {
 		const { store } = this.opts;
 		for (const t of store.withStatus('reviewing')) {
 			if (this.active.has(t.id)) continue;
+			// 组长叫停了：不再开复核（叫停由任务池那边改回排队；第 3b 步挑错：原来会反复开复核、马上又中止）
+			if (t.stop_note) continue;
 			const list = this.reviewers(t.agent);
 			const reviewer = list.find((a) => this.usable(a));
 			if (!reviewer) {
@@ -712,13 +1171,18 @@ export class Runner {
 		const diff = await git(cfg.git, t.worktree, ['diff', '--no-color', t.base_sha, 'HEAD']).catch(() => '');
 		const prompt = reviewPrompt(t, project, protectedGlobs, { worker: t.agent, diff, gateReport: t.last_report, workerReport: lastReport(store, t.id, t.agent) });
 		const { r, attemptId } = await this.runAux(t, this.opts.adapters[reviewer], t.worktree, prompt, 'review', signal);
-		if (r.outcome === 'cancelled' || store.getTask(t.id)?.status === 'cancelled') return;
+		// 组长叫停了（复核被中止）：先照常丢掉复核时动过的文件，再改回排队按新说明返工
+		const stopped = Boolean(t.team_id && store.getTask(t.id)?.stop_note);
+		if (!stopped && (r.outcome === 'cancelled' || store.getTask(t.id)?.status === 'cancelled')) return;
 		// 复核只读：万一动了文件，丢掉这些改动，保持验收通过时的样子
-		if (await changedSince(cfg.git, t.worktree, 'HEAD')) {
+		if (await changedSince(cfg.git, t.worktree, 'HEAD', teamExclude(t))) {
 			await git(cfg.git, t.worktree, ['reset', '--hard', 'HEAD']);
-			await git(cfg.git, t.worktree, ['clean', '-fd']);
+			// 工作组的活：.hive 不能跟着被清掉（里面有还没处理的信和回复）；平时它靠 .hive\.gitignore 不被清，那个文件被删了也不怕
+			await git(cfg.git, t.worktree, ['clean', '-fd', ...(t.team_id ? ['-e', '.hive'] : [])]);
 			store.addEvent(t.id, attemptId, 'warn', 'review', `${reviewer} 复核时改动了文件，已丢弃这些改动`);
 		}
+		if (stopped && applyStop(this, t)) return;
+		if (stopped && (r.outcome === 'cancelled' || store.getTask(t.id)?.status === 'cancelled')) return;
 		if (r.outcome === 'error' && r.errorCode === 'QUOTA_EXHAUSTED') {
 			// 留在“复核中”，下一轮换另一家或直接交给你
 			return this.pauseForQuota(reviewer, r);
@@ -778,11 +1242,14 @@ export class Runner {
 	async finishPlan(t: Task, repo: string, attemptId: number, finalText: string, roundFailed: (text: string) => Promise<void>): Promise<void> {
 		const { cfg, store } = this.opts;
 		let plan;
+		// AI 写的模型 / 强度不合规时只去掉那两个字段，不让整份方案作废（见 normalizePlan 的 loose）
+		const loose = { defaultAgent: t.child_agent ?? 'dsh', dropped: [] as string[] };
 		try {
-			plan = normalizePlan(extractPlan(finalText), enabledAgents(cfg));
+			plan = normalizePlan(extractPlan(finalText), enabledAgents(cfg), loose);
 		} catch (e) {
 			return roundFailed(`✘ 没有得到可用的拆分方案：${e instanceof Error ? e.message : String(e)}`);
 		}
+		for (const why of loose.dropped) store.addEvent(t.id, attemptId, 'warn', 'plan', why);
 		if (await changedSince(cfg.git, t.worktree!, t.base_sha!)) {
 			store.addEvent(t.id, attemptId, 'warn', 'plan', '拆分时 AI 改动了文件，这些改动不会被采用');
 		}

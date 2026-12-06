@@ -27,6 +27,18 @@ const SCAN_WARN: { re: RegExp; label: string }[] = [
 	{ re: /child_process|\bexecSync\b|\bspawnSync?\(|\bsubprocess\b|\bos\.system\(|Start-Process/i, label: '在代码里启动外部程序' },
 ];
 
+// 12-06 实测 #48：Codex 自带生图存在 ~\.codex\generated_images\<会话号>\ 里（这个文件夹允许读），
+// AI 在说明里写一句“图是从哪复制来的”很正常，不该因为路径里有 .codex 就判失败。
+// 只抹掉 generated_images 里面的那段路径；带 .. 的照旧（防 generated_images\..\auth.json），同一行别的凭据路径照旧拦
+const CODEX_IMAGE_PATH = /\.codex[\\/]+generated_images(?=[\\/\s"'`)\]]|$)[^\s"'`|&;<>()[\]]*/gi;
+// 同一天实测 #49：Gemini 生图子代理的图存成 ~\.gemini\antigravity-cli\brain\<对话号>\gemini_image_<数字>.jpg，
+// 只认“正好是这张图”的完整路径（对话文件夹本身、里面的对话记录照旧拦）
+const GEMINI_IMAGE_PATH = /\.gemini[\\/]+antigravity-cli[\\/]+brain[\\/]+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[\\/]+gemini_image_[0-9]+\.(?:jpe?g|png|webp)(?=[\s"'`)\],，。;；:：]|$)/gi;
+const maskCodexImagePaths = (text: string): string =>
+	text
+		.replace(CODEX_IMAGE_PATH, (m) => (/(^|[\\/])\.\.([\\/]|$)/.test(m) ? m : ' '.repeat(m.length)))
+		.replace(GEMINI_IMAGE_PATH, (m) => ' '.repeat(m.length));
+
 export function scanAddedLines(diff: string): { fail: string[]; warn: string[] } {
 	const fail: string[] = [];
 	const warn: string[] = [];
@@ -39,7 +51,8 @@ export function scanAddedLines(diff: string): { fail: string[]; warn: string[] }
 		if (!line.startsWith('+') || line.startsWith('+++')) continue;
 		const text = line.slice(1).trim();
 		const hit = (label: string) => `${file}：${label}：${text.slice(0, 100)}`;
-		for (const r of SCAN_FAIL) if (r.re.test(text)) fail.push(hit(r.label));
+		const failText = maskCodexImagePaths(text);
+		for (const r of SCAN_FAIL) if (r.re.test(failText)) fail.push(hit(r.label));
 		for (const r of SCAN_WARN) if (r.re.test(text)) warn.push(hit(r.label));
 	}
 	return { fail: fail.slice(0, 20), warn: warn.slice(0, 20) };
@@ -57,15 +70,22 @@ export type GateInput = {
 	commands: GateCmd[];
 	// 各副本共用的 Rust 编译缓存目录
 	cargoTarget?: string;
+	// 不算改动的目录（工作组的活传 ['.hive']）；改动清单里还出现这些目录就判失败（忽略规则丢了）
+	exclude?: string[];
+	// 工作组的活：你批准过的受保护文件例外（glob），从受保护规则里扣掉（第 2b 步）
+	exempt?: string[];
+	// 工作组的额外检查结果（冲突标记残留等，src/team/gates.ts）和只提醒不判失败的提示
+	extra?: GateResult[];
+	extraWarnings?: string[];
 };
 
 // 纯路径规则，单独导出便于测试
 export function checkPaths(
 	changed: string[],
-	rules: { allow: string[]; readonly: string[]; protectedGlobs: string[] },
+	rules: { allow: string[]; readonly: string[]; protectedGlobs: string[]; exempt?: string[] },
 ): GateResult[] {
 	const results: GateResult[] = [];
-	const prot = changed.filter((f) => matchAny(f, rules.protectedGlobs));
+	const prot = changed.filter((f) => matchAny(f, rules.protectedGlobs) && !(rules.exempt?.length && matchAny(f, rules.exempt)));
 	results.push({
 		name: '受保护文件',
 		ok: prot.length === 0,
@@ -103,13 +123,23 @@ export function gateEnv(opts: { cargoTarget?: string } = {}): NodeJS.ProcessEnv 
 }
 
 export async function runGates(input: GateInput): Promise<GateReport> {
-	await stageAll(input.git, input.worktree);
+	await stageAll(input.git, input.worktree, input.exclude);
 	const changed = await changedFiles(input.git, input.worktree, input.baseSha);
 	const lines = await changedLines(input.git, input.worktree, input.baseSha);
 	const results: GateResult[] = [];
 
 	results.push({ name: '有改动', ok: changed.length > 0, detail: changed.length ? `${changed.length} 个文件` : '没有任何改动' });
+	if (input.exclude?.length) {
+		// 第三层保护：前两层（.hive\.gitignore 和暂存时排除）都在的话这里永远是空的
+		const leaked = changed.filter((f) => input.exclude!.some((d) => f === d || f.startsWith(`${d}/`)));
+		results.push({
+			name: '工作组工具目录',
+			ok: leaked.length === 0,
+			detail: leaked.length ? `改动清单里出现了不该提交的目录（忽略规则丢了）：${leaked.join(', ')}` : '没有混进提交',
+		});
+	}
 	results.push(...checkPaths(changed, input));
+	if (input.extra?.length) results.push(...input.extra);
 	results.push({
 		name: '改动规模',
 		ok: changed.length <= input.maxFiles && lines <= input.maxLines,
@@ -132,7 +162,7 @@ export async function runGates(input: GateInput): Promise<GateReport> {
 	if (pathsOk) results.push(...(await runCommands(input.commands, input.worktree, { cargoTarget: input.cargoTarget })));
 	else for (const g of input.commands) results.push({ name: g.name, ok: false, detail: '已跳过（前面的检查未通过）' });
 
-	return { ok: results.every((r) => r.ok), changed, lines, results, warnings: scan.warn, needsHuman: results.some((r) => r.human) };
+	return { ok: results.every((r) => r.ok), changed, lines, results, warnings: [...scan.warn, ...(input.extraWarnings ?? [])], needsHuman: results.some((r) => r.human) };
 }
 
 // 只跑项目的验收命令（合并后在临时副本里复检也用它）
